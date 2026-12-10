@@ -4,7 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#f4f3ef" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Cartões" />
   <title>Família Cartões</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icons/icon-180.png" />
   <link rel="stylesheet" href="styles.css" />
   <style>
     .card-picker { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
@@ -31,6 +37,7 @@
     .color-picker { display:flex; flex-wrap:wrap; gap:7px; margin:8px 0 14px; }
     .color-swatch { width:28px; height:28px; border:2px solid #fff; border-radius:50%; box-shadow:0 0 0 1px var(--line); cursor:pointer; }
     .color-swatch.active { box-shadow:0 0 0 3px var(--ink); }
+    .install-app { padding:9px 12px; }
     @media(max-width:980px) { .management-grid { grid-template-columns:1fr; } }
     @media(max-width:980px) { .content-grid { grid-template-columns:1fr; } }
   </style>
@@ -48,6 +55,7 @@
       <button class="primary login-submit" type="submit">Entrar</button>
       <button type="button" class="text-action" id="open-forgot-password" style="margin-top:12px;width:100%">Esqueci minha senha</button>
       <button type="button" class="text-action" id="open-signup" style="margin-top:8px;width:100%">Criar uma conta</button>
+      <button type="button" class="secondary install-app" id="install-app-login" hidden>Instalar aplicativo</button>
     </form>
   </section>
 
@@ -67,7 +75,7 @@
     <main>
       <header>
         <div><p class="eyebrow">CONTROLE FAMILIAR</p><h1 id="page-title">Visão geral</h1></div>
-        <div class="header-actions"><label class="month-picker">Fatura de <input id="bill-month" type="month" /></label><label class="card-picker">Cartão <select id="dashboard-card"><option value="all">Todos os cartões</option></select></label><button class="primary" id="open-expense">＋ Nova compra</button></div>
+        <div class="header-actions"><label class="month-picker">Fatura de <input id="bill-month" type="month" /></label><label class="card-picker">Cartão <select id="dashboard-card"><option value="all">Todos os cartões</option></select></label><button type="button" class="secondary install-app" id="install-app-header" hidden>Instalar aplicativo</button><button class="primary" id="open-expense">＋ Nova compra</button></div>
       </header>
 
 

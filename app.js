@@ -856,3 +856,34 @@ refreshSession().catch(() => {
   $("#login-screen").hidden = false;
   $("#app-shell").hidden = true;
 });
+
+let deferredInstallPrompt = null;
+const installButtons = [$("#install-app-login"), $("#install-app-header")];
+const updateInstallButtons = visible => installButtons.forEach(button => { button.hidden = !visible; });
+
+window.addEventListener("beforeinstallprompt", event => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  updateInstallButtons(true);
+});
+
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  updateInstallButtons(false);
+});
+
+installButtons.forEach(button => button.addEventListener("click", async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  updateInstallButtons(false);
+}));
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(error => {
+      console.error("Não foi possível registrar o modo instalável:", error);
+    });
+  });
+}

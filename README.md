@@ -16,6 +16,7 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Categorias e limites orçamentários por família, categoria ou membro
 - Importação assistida de CSV e leitura básica de PDF
 - Responsividade para celular e desktop
+- Instalação como PWA em dispositivos compatíveis
 
 ## Executar localmente
 
@@ -91,6 +92,12 @@ npm run dev
 ```bash
 npm test
 ```
+
+## Usar no celular
+
+Abra o endereço HTTPS da aplicação no navegador do celular. Em navegadores compatíveis, use **Instalar aplicativo** ou **Adicionar à tela inicial**. No iPhone/iPad, use Compartilhar → **Adicionar à Tela de Início** no Safari.
+
+O PWA permite abrir a interface básica sem conexão, mas despesas e demais dados exigem internet e nunca são armazenados no cache offline.
 
 ## Segurança e próximos passos
 
