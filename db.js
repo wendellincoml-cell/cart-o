@@ -33,6 +33,35 @@ if (usingPostgres) {
     async run(sql, params = []) {
       const result = await pool.query(convertPlaceholders(sql), params);
       return { changes: result.rowCount || 0 };
+    },
+    async transaction(callback) {
+      const client = await pool.connect();
+      const transaction = {
+        async exec(sql) { await client.query(sql); },
+        async get(sql, params = []) {
+          const result = await client.query(convertPlaceholders(sql), params);
+          return result.rows[0] || undefined;
+        },
+        async all(sql, params = []) {
+          const result = await client.query(convertPlaceholders(sql), params);
+          return result.rows;
+        },
+        async run(sql, params = []) {
+          const result = await client.query(convertPlaceholders(sql), params);
+          return { changes: result.rowCount || 0 };
+        }
+      };
+      try {
+        await client.query("BEGIN");
+        const result = await callback(transaction);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
     }
   };
 } else {
@@ -40,11 +69,35 @@ if (usingPostgres) {
   fs.mkdirSync(dataDir, { recursive: true });
   const sqlite = new DatabaseSync(process.env.DB_PATH || path.join(dataDir, "familia.db"));
   sqlite.exec("PRAGMA foreign_keys = ON");
-  adapter = {
+  const sqliteAdapter = {
     async exec(sql) { sqlite.exec(sql); },
     async get(sql, params = []) { return sqlite.prepare(sql).get(...params); },
     async all(sql, params = []) { return sqlite.prepare(sql).all(...params); },
     async run(sql, params = []) { return sqlite.prepare(sql).run(...params); }
+  };
+  let transactionQueue = Promise.resolve();
+  adapter = {
+    ...sqliteAdapter,
+    async transaction(callback) {
+      const previous = transactionQueue;
+      let release;
+      transactionQueue = new Promise(resolve => { release = resolve; });
+      await previous;
+      let transactionStarted = false;
+      try {
+        sqlite.exec("BEGIN IMMEDIATE");
+        transactionStarted = true;
+        const result = await callback(sqliteAdapter);
+        sqlite.exec("COMMIT");
+        transactionStarted = false;
+        return result;
+      } catch (error) {
+        if (transactionStarted) sqlite.exec("ROLLBACK");
+        throw error;
+      } finally {
+        release();
+      }
+    }
   };
 }
 

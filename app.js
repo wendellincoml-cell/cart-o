@@ -4,6 +4,7 @@ let categories = [];
 let expenses = [];
 let budgets = [];
 let activeUser = null;
+let canLinkInvitation = false;
 let billMonth = new Date().toISOString().slice(0, 7);
 let dashboardCardId = "all";
 let importedRows = [];
@@ -151,6 +152,7 @@ const getMonthExpenses = month => expenses
 
 function applySession(data) {
   activeUser = data.user;
+  canLinkInvitation = Boolean(data.canLinkInvitation);
   users = data.users || [];
   cards = data.cards || [];
   categories = data.categories || [];
@@ -433,6 +435,61 @@ $("#dashboard-card").addEventListener("change", event => {
 });
 
 const open = selector => $(selector).showModal();
+$("#profile-avatar").innerHTML = avatarOptions.map(([value, label, glyph]) =>
+  `<option value="${escapeHTML(value)}">${escapeHTML(glyph)} ${escapeHTML(label)}</option>`
+).join("");
+$("#profile-color").innerHTML = colorOptions.map(([value, label]) =>
+  `<option value="${escapeHTML(value)}">${escapeHTML(label)}</option>`
+).join("");
+function openProfile() {
+  $("#profile-form [name=name]").value = activeUser.name;
+  $("#profile-avatar").value = activeUser.avatar || "person";
+  $("#profile-color").value = activeUser.color || colorOptions[0][0];
+  renderColorPicker("#profile-color", "#profile-color-picker");
+  $("#profile-link-section").hidden = !canLinkInvitation;
+  $("#profile-invite-code").value = "";
+  $("#profile-link-error").textContent = "";
+  open("#profile-modal");
+}
+$("#open-profile").addEventListener("click", openProfile);
+$("#open-profile-header").addEventListener("click", openProfile);
+$("#profile-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
+  try {
+    await api("/api/profile", {
+      method: "PATCH",
+      body: JSON.stringify({
+        name: form.get("name"),
+        avatar: form.get("avatar"),
+        color: form.get("color")
+      })
+    });
+    await refreshSession();
+    $("#profile-modal").close();
+  } catch (error) {
+    alert(error.message);
+  }
+});
+$("#link-profile").addEventListener("click", async () => {
+  const button = $("#link-profile");
+  $("#profile-link-error").textContent = "";
+  button.disabled = true;
+  try {
+    const data = await api("/api/profile/link-invitation", {
+      method: "POST",
+      body: JSON.stringify({ code: $("#profile-invite-code").value })
+    });
+    applySession(data);
+    $("#profile-modal").close();
+    alert(`Conta vinculada com o perfil de ${data.user.role === "admin" ? "administrador" : "membro"}.`);
+  } catch (error) {
+    $("#profile-link-error").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 function openExpenseCreate() {
   $("#expense-form").reset();
   $("#expense-form [name=id]").value = "";

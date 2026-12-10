@@ -118,6 +118,12 @@ const familyStatement = async (familyId, requester) => {
   return { users, cards, categories, expenses: expenseRows, budgets };
 };
 
+const canLinkInvitation = async user => {
+  if (user.role !== "admin") return false;
+  const result = await db.get("SELECT COUNT(*) AS count FROM users WHERE family_id = ?", [user.family_id]);
+  return Number(result?.count) === 1;
+};
+
 app.post("/api/auth/login", async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
@@ -143,7 +149,11 @@ app.post("/api/auth/login", async (req, res) => {
     new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
   ]);
   res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
-  res.json({ user: publicUser(user), ...(await familyStatement(user.family_id, user)) });
+  res.json({
+    user: publicUser(user),
+    ...(await familyStatement(user.family_id, user)),
+    canLinkInvitation: await canLinkInvitation(user)
+  });
 });
 
 app.post("/api/auth/signup", async (req, res) => {
@@ -154,61 +164,81 @@ app.post("/api/auth/signup", async (req, res) => {
   if (!name || !email || password.length < 8) {
     return res.status(400).json({ error: "Nome, e-mail e uma senha de pelo menos 8 caracteres são obrigatórios." });
   }
-  if (await db.get("SELECT id FROM users WHERE email = ?", [email])) {
-    return res.status(409).json({ error: "Este e-mail já está cadastrado." });
+  let result;
+  try {
+    result = await db.transaction(async tx => {
+      if (await tx.get("SELECT id FROM users WHERE email = ?", [email])) {
+        return { error: "Este e-mail já está cadastrado.", status: 409 };
+      }
+
+      let familyId;
+      let role = "admin";
+      const now = new Date().toISOString();
+      if (inviteCode) {
+        const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [inviteCode]);
+        if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
+          return { error: "Convite inválido ou expirado.", status: 400 };
+        }
+        familyId = invitation.family_id;
+        role = invitation.role === "admin" ? "admin" : "member";
+      } else {
+        familyId = crypto.randomUUID();
+        await tx.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", [
+          familyId,
+          String(req.body.familyName || "").trim() || `${name} e família`,
+          now
+        ]);
+      }
+
+      const userId = crypto.randomUUID();
+      await tx.run(`
+        INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        userId,
+        familyId,
+        name,
+        email,
+        bcrypt.hashSync(password, 12),
+        role,
+        req.body.color || "#7059d8",
+        req.body.avatar || "person",
+        now
+      ]);
+
+      if (inviteCode) {
+        const claimed = await tx.run(
+          "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+          [userId, now, inviteCode, now]
+        );
+        if (!claimed.changes) {
+          const error = new Error("Convite inválido ou expirado.");
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+      const user = await tx.get("SELECT * FROM users WHERE id = ?", [userId]);
+      const sessionId = crypto.randomUUID();
+      await tx.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
+        sessionId,
+        userId,
+        new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+      ]);
+      return { user, sessionId };
+    });
+  } catch (error) {
+    if (error.statusCode === 400) return res.status(400).json({ error: error.message });
+    throw error;
   }
 
-  let familyId;
-  let role = "admin";
-  if (inviteCode) {
-    const invitation = await db.get("SELECT * FROM family_invitations WHERE code = ?", [inviteCode]);
-    if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
-      return res.status(400).json({ error: "Convite inválido ou expirado." });
-    }
-    familyId = invitation.family_id;
-    role = invitation.role === "admin" ? "admin" : "member";
-  } else {
-    familyId = crypto.randomUUID();
-    await db.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", [
-      familyId,
-      req.body.familyName?.trim() || `${name} e família`,
-      new Date().toISOString()
-    ]);
-  }
-
-  const userId = crypto.randomUUID();
-  await db.run(`
-    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [
-    userId,
-    familyId,
-    name,
-    email,
-    bcrypt.hashSync(password, 12),
-    role,
-    req.body.color || "#7059d8",
-    req.body.avatar || "person",
-    new Date().toISOString()
-  ]);
-
-  if (inviteCode) {
-    await db.run("UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ?", [
-      userId,
-      new Date().toISOString(),
-      inviteCode
-    ]);
-  }
-
-  const user = await db.get("SELECT * FROM users WHERE id = ?", [userId]);
-  const sessionId = crypto.randomUUID();
-  await db.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
-    sessionId,
-    user.id,
-    new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
-  ]);
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  const { user, sessionId } = result;
   res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
-  res.status(201).json({ user: publicUser(user), ...(await familyStatement(user.family_id, user)) });
+  res.status(201).json({
+    user: publicUser(user),
+    ...(await familyStatement(user.family_id, user)),
+    canLinkInvitation: await canLinkInvitation(user)
+  });
 });
 
 app.post("/api/auth/logout", requireAuth, async (req, res) => {
@@ -273,7 +303,98 @@ app.post("/api/auth/reset-password", async (req, res) => {
 });
 
 app.get("/api/session", requireAuth, async (req, res) => {
-  res.json({ user: publicUser(req.user), ...(await familyStatement(req.user.family_id, req.user)) });
+  res.json({
+    user: publicUser(req.user),
+    ...(await familyStatement(req.user.family_id, req.user)),
+    canLinkInvitation: await canLinkInvitation(req.user)
+  });
+});
+
+app.patch("/api/profile", requireAuth, async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const color = String(req.body.color || "");
+  const avatar = String(req.body.avatar || "");
+  if (!name || name.length > 80) return res.status(400).json({ error: "Informe um nome com até 80 caracteres." });
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return res.status(400).json({ error: "Escolha uma cor válida para o perfil." });
+  if (!/^[a-z0-9-]{1,32}$/i.test(avatar)) return res.status(400).json({ error: "Escolha um avatar válido." });
+  await db.run("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?", [
+    name,
+    color,
+    avatar,
+    req.user.id
+  ]);
+  const user = await db.get("SELECT * FROM users WHERE id = ?", [req.user.id]);
+  res.json({ user: publicUser(user) });
+});
+
+app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
+  const code = String(req.body.code || "").trim();
+  if (!code) return res.status(400).json({ error: "Informe o código do administrador." });
+
+  const result = await db.transaction(async tx => {
+    const user = await tx.get("SELECT * FROM users WHERE id = ?", [req.user.id]);
+    const sourceUsers = await tx.get("SELECT COUNT(*) AS count FROM users WHERE family_id = ?", [user.family_id]);
+    if (user.role !== "admin" || Number(sourceUsers?.count) !== 1) {
+      return { error: "Esta conta não pode ser vinculada. Somente uma conta que ainda seja a única da própria família pode usar um código.", status: 409 };
+    }
+    const lockedUser = await tx.run(
+      "UPDATE users SET family_id = family_id WHERE id = ? AND family_id = ? AND role = 'admin'",
+      [user.id, user.family_id]
+    );
+    if (!lockedUser.changes) {
+      return { error: "Esta conta já foi vinculada a outra família.", status: 409 };
+    }
+
+    const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [code]);
+    const now = new Date().toISOString();
+    if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date() || invitation.family_id === user.family_id) {
+      return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
+    }
+
+    const claimed = await tx.run(
+      "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+      [user.id, now, code, now]
+    );
+    if (!claimed.changes) return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
+
+    const sourceCategories = await tx.all("SELECT id, name FROM categories WHERE family_id = ?", [user.family_id]);
+    const targetCategories = await tx.all("SELECT id, name FROM categories WHERE family_id = ?", [invitation.family_id]);
+    const targetCategoryByName = new Map(targetCategories.map(category => [category.name, category.id]));
+    for (const category of sourceCategories) {
+      const targetCategoryId = targetCategoryByName.get(category.name);
+      if (targetCategoryId) {
+        await tx.run("UPDATE expenses SET category_id = ? WHERE category_id = ? AND family_id = ?", [
+          targetCategoryId, category.id, user.family_id
+        ]);
+        await tx.run("UPDATE budgets SET category_id = ? WHERE category_id = ? AND family_id = ?", [
+          targetCategoryId, category.id, user.family_id
+        ]);
+        await tx.run("DELETE FROM categories WHERE id = ?", [category.id]);
+      } else {
+        await tx.run("UPDATE categories SET family_id = ? WHERE id = ?", [invitation.family_id, category.id]);
+      }
+    }
+
+    await tx.run("UPDATE cards SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
+    await tx.run("UPDATE expenses SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
+    await tx.run("UPDATE budgets SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
+    await tx.run("UPDATE users SET family_id = ?, role = ? WHERE id = ?", [
+      invitation.family_id,
+      invitation.role === "admin" ? "admin" : "member",
+      user.id
+    ]);
+    await tx.run("DELETE FROM families WHERE id = ?", [user.family_id]);
+
+    const linkedUser = await tx.get("SELECT * FROM users WHERE id = ?", [user.id]);
+    return { user: linkedUser };
+  });
+
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  res.json({
+    user: publicUser(result.user),
+    ...(await familyStatement(result.user.family_id, result.user)),
+    canLinkInvitation: await canLinkInvitation(result.user)
+  });
 });
 
 app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {

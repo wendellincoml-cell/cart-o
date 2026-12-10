@@ -210,3 +210,143 @@ test("administrator invitation links a member to the family", async () => {
   assert.equal(body.user.avatar, "fox");
   assert.equal(body.users.length, 1);
 });
+
+test("a standalone account can link by code and transfer its family data", async () => {
+  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Conta Vinculada",
+      email: `vinculada-${process.pid}@familia.com`,
+      password: "senha-segura"
+    })
+  });
+  assert.equal(signup.status, 201);
+  const signupBody = await signup.json();
+  const accountCookie = signup.headers.get("set-cookie").split(";")[0];
+  const sourceFamilyId = (await db.get("SELECT family_id FROM users WHERE id = ?", [signupBody.user.id])).family_id;
+
+  await db.run("INSERT INTO cards (id, family_id, name, digits, created_at) VALUES (?, ?, ?, ?, ?)", [
+    `card-link-${process.pid}`, sourceFamilyId, "Cartão pessoal", "1234", new Date().toISOString()
+  ]);
+  await db.run("INSERT INTO categories (id, family_id, name, created_at) VALUES (?, ?, ?, ?)", [
+    `category-link-${process.pid}`, sourceFamilyId, "Alimentação", new Date().toISOString()
+  ]);
+  await db.run(`
+    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    `expense-link-${process.pid}`, sourceFamilyId, "Compra antes do vínculo", 42, "2026-12-10",
+    signupBody.user.id, `card-link-${process.pid}`, `category-link-${process.pid}`, 1, "planned", new Date().toISOString()
+  ]);
+  await db.run(`
+    INSERT INTO budgets (id, family_id, category_id, user_id, month, amount, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `, [
+    `budget-link-${process.pid}`, sourceFamilyId, `category-link-${process.pid}`, signupBody.user.id,
+    "2026-12", 200, new Date().toISOString()
+  ]);
+
+  const invitationResponse = await fetch(`${baseUrl}/api/invitations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "member" })
+  });
+  const invitation = await invitationResponse.json();
+  const invalidCode = await fetch(`${baseUrl}/api/profile/link-invitation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: accountCookie },
+    body: JSON.stringify({ code: "codigo-invalido" })
+  });
+  assert.equal(invalidCode.status, 400);
+
+  const response = await fetch(`${baseUrl}/api/profile/link-invitation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: accountCookie },
+    body: JSON.stringify({ code: invitation.code })
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.user.role, "member");
+  assert.equal(body.canLinkInvitation, false);
+  assert.ok(body.expenses.some(expense => expense.description === "Compra antes do vínculo"));
+  assert.ok(body.cards.some(card => card.id === `card-link-${process.pid}`));
+  assert.ok(body.categories.some(category => category.name === "Alimentação"));
+
+  const migratedExpense = await db.get("SELECT family_id, category_id FROM expenses WHERE id = ?", [
+    `expense-link-${process.pid}`
+  ]);
+  assert.equal(migratedExpense.family_id, "family-demo");
+  assert.equal(migratedExpense.category_id, "category-alimentacao");
+  const migratedBudget = await db.get("SELECT family_id, category_id FROM budgets WHERE id = ?", [
+    `budget-link-${process.pid}`
+  ]);
+  assert.equal(migratedBudget.family_id, "family-demo");
+  assert.equal(migratedBudget.category_id, "category-alimentacao");
+  assert.equal(await db.get("SELECT id FROM families WHERE id = ?", [sourceFamilyId]), undefined);
+});
+
+test("profile linking applies the administrator role selected for the code", async () => {
+  const invitationResponse = await fetch(`${baseUrl}/api/invitations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "admin" })
+  });
+  const invitation = await invitationResponse.json();
+  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Admin Vinculado",
+      email: `admin-vinculado-${process.pid}@familia.com`,
+      password: "senha-segura"
+    })
+  });
+  const accountCookie = signup.headers.get("set-cookie").split(";")[0];
+  const response = await fetch(`${baseUrl}/api/profile/link-invitation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: accountCookie },
+    body: JSON.stringify({ code: invitation.code })
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.user.role, "admin");
+  assert.ok(body.users.some(user => user.id === body.user.id));
+});
+
+test("an account already in a family cannot claim another invitation", async () => {
+  const invitationResponse = await fetch(`${baseUrl}/api/invitations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "member" })
+  });
+  const invitation = await invitationResponse.json();
+  const response = await fetch(`${baseUrl}/api/profile/link-invitation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ code: invitation.code })
+  });
+  assert.equal(response.status, 409);
+  const storedInvitation = await db.get("SELECT used_by FROM family_invitations WHERE code = ?", [invitation.code]);
+  assert.equal(storedInvitation.used_by, null);
+});
+
+test("a member can update their own profile", async () => {
+  const response = await fetch(`${baseUrl}/api/profile`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ name: "Ana Atualizada", avatar: "fox", color: "#4a9d91" })
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.user.name, "Ana Atualizada");
+  assert.equal(body.user.avatar, "fox");
+  assert.equal(body.user.color, "#4a9d91");
+
+  const invalidColor = await fetch(`${baseUrl}/api/profile`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ name: "Ana", avatar: "fox", color: "red" })
+  });
+  assert.equal(invalidColor.status, 400);
+});
