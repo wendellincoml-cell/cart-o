@@ -291,7 +291,8 @@ $("#open-signup").addEventListener("click", () => open("#signup-modal"));
 $("#signup-form").addEventListener("submit", async event => {
   event.preventDefault();
   $("#signup-error").textContent = "";
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   try {
     const data = await api("/api/auth/signup", {
       method: "POST",
@@ -303,7 +304,7 @@ $("#signup-form").addEventListener("submit", async event => {
         inviteCode: form.get("inviteCode")
       })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $("#signup-modal").close();
     applySession(data);
   } catch (error) {
@@ -533,7 +534,8 @@ document.querySelectorAll("[data-close]").forEach(button => button.addEventListe
 
 $("#expense-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const id = form.get("id");
   try {
     await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {
@@ -549,7 +551,7 @@ $("#expense-form").addEventListener("submit", async event => {
         installments: Number(form.get("installments"))
       })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
     $("#expense-modal").close();
     await refreshSession();
@@ -558,7 +560,8 @@ $("#expense-form").addEventListener("submit", async event => {
 
 $("#card-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const id = form.get("id");
   try {
     await api(id ? `/api/cards/${encodeURIComponent(id)}` : "/api/cards", {
@@ -571,7 +574,7 @@ $("#card-form").addEventListener("submit", async event => {
         dueDay: form.get("dueDay") ? Number(form.get("dueDay")) : null
       })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $("#card-modal").close();
     await refreshSession();
   } catch (error) { alert(error.message); }
@@ -579,7 +582,8 @@ $("#card-form").addEventListener("submit", async event => {
 
 $("#user-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const id = form.get("id");
   try {
     await api(id ? `/api/users/${encodeURIComponent(id)}` : "/api/users", {
@@ -593,7 +597,7 @@ $("#user-form").addEventListener("submit", async event => {
         role: form.get("role")
       })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $("#user-modal").close();
     await refreshSession();
   } catch (error) { alert(error.message); }
@@ -601,14 +605,15 @@ $("#user-form").addEventListener("submit", async event => {
 
 $("#category-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const id = form.get("id");
   try {
     await api(id ? `/api/categories/${encodeURIComponent(id)}` : "/api/categories", {
       method: id ? "PATCH" : "POST",
       body: JSON.stringify({ name: form.get("name"), color: form.get("color") })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $("#category-modal").close();
     await refreshSession();
   } catch (error) { alert(error.message); }
@@ -616,7 +621,8 @@ $("#category-form").addEventListener("submit", async event => {
 
 $("#budget-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const id = form.get("id");
   try {
     await api(id ? `/api/budgets/${encodeURIComponent(id)}` : "/api/budgets", {
@@ -628,7 +634,7 @@ $("#budget-form").addEventListener("submit", async event => {
         userId: form.get("user") || null
       })
     });
-    event.currentTarget.reset();
+    formElement.reset();
     $("#budget-modal").close();
     await refreshSession();
   } catch (error) { alert(error.message); }
