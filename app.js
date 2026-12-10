@@ -8,6 +8,33 @@ let billMonth = new Date().toISOString().slice(0, 7);
 let dashboardCardId = "all";
 let importedRows = [];
 
+const colorOptions = [
+  ["#7059d8", "Roxo"],
+  ["#8b5cf6", "Violeta"],
+  ["#a78bfa", "Lavanda"],
+  ["#ee7c55", "Laranja"],
+  ["#f59e0b", "Ambar"],
+  ["#fbbf24", "Ouro"],
+  ["#4a9d91", "Verde"],
+  ["#22c55e", "Verde vivo"],
+  ["#10b981", "Esmeralda"],
+  ["#4d86c6", "Azul"],
+  ["#2563eb", "Azul intenso"],
+  ["#38bdf8", "Ceu"],
+  ["#06b6d4", "Ciano"],
+  ["#14b8a6", "Turquesa"],
+  ["#d45b78", "Rosa"],
+  ["#ec4899", "Pink"],
+  ["#f472b6", "Rosa claro"],
+  ["#ef4444", "Vermelho"],
+  ["#dc2626", "Vermelho intenso"],
+  ["#fb7185", "Coral"],
+  ["#8b6f47", "Marrom"],
+  ["#78716c", "Pedra"],
+  ["#64748b", "Ardosia"],
+  ["#77766f", "Cinza"]
+];
+
 const avatarOptions = [
   ["person", "Pessoa", "🧑"],
   ["woman", "Mulher", "👩"],
@@ -67,6 +94,27 @@ function renderAvatarPicker() {
 
 const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+function renderColorPicker(selectSelector, containerId) {
+  const select = document.querySelector(selectSelector);
+  if (!select) return;
+  select.hidden = true;
+  let container = document.querySelector(containerId);
+  if (!container) {
+    container = document.createElement("div");
+    container.id = containerId.replace("#", "");
+    container.className = "color-picker";
+    container.setAttribute("aria-label", "Cores disponíveis");
+    select.closest("label")?.after(container);
+  }
+  const current = select.value || colorOptions[0][0];
+  container.innerHTML = colorOptions.map(([value, label]) =>
+    `<button type="button" class="color-swatch${value === current ? " active" : ""}" data-color="${value}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}" style="background:${value}"></button>`
+  ).join("");
+  container.querySelectorAll("[data-color]").forEach(button => button.addEventListener("click", () => {
+    select.value = button.dataset.color;
+    container.querySelectorAll("[data-color]").forEach(item => item.classList.toggle("active", item === button));
+  }));
+}
 renderAvatarPicker();
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
@@ -362,6 +410,8 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
 }));
 
 $("#bill-month").value = billMonth;
+renderColorPicker("#user-form [name=color]", "#user-color-picker");
+renderColorPicker("#category-form [name=color]", "#category-color-picker");
 $("#bill-month").addEventListener("change", event => {
   if (event.target.value) { billMonth = event.target.value; renderDashboard(); renderUsers(); }
 });
@@ -436,6 +486,7 @@ function openCategoryCreate() {
   $("#category-form [name=id]").value = "";
   $("#category-modal-title").textContent = "Nova categoria";
   $("#category-submit").textContent = "Adicionar categoria";
+  renderColorPicker("#category-form [name=color]", "#category-color-picker");
   open("#category-modal");
 }
 function openCategoryEdit(id) {
@@ -444,6 +495,7 @@ function openCategoryEdit(id) {
   $("#category-form [name=id]").value = category.id;
   $("#category-form [name=name]").value = category.name;
   $("#category-form [name=color]").value = category.color;
+  renderColorPicker("#category-form [name=color]", "#category-color-picker");
   $("#category-modal-title").textContent = "Editar categoria";
   $("#category-submit").textContent = "Salvar alterações";
   open("#category-modal");
@@ -494,6 +546,7 @@ function openUserCreate() {
   $("#invite-code").textContent = "";
   $("#user-modal-title").textContent = "Novo membro";
   $("#user-submit").textContent = "Adicionar membro";
+  renderColorPicker("#user-form [name=color]", "#user-color-picker");
   open("#user-modal");
 }
 function openUserEdit(id) {
@@ -507,6 +560,7 @@ function openUserEdit(id) {
   $("#user-form [name=role]").value = user.role;
   $("#user-form [name=color]").value = user.color;
   setAvatarSelection(user.avatar);
+  renderColorPicker("#user-form [name=color]", "#user-color-picker");
   $("#user-modal-title").textContent = "Editar membro";
   $("#user-submit").textContent = "Salvar alterações";
   open("#user-modal");
