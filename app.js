@@ -64,10 +64,10 @@ function renderAvatarPicker() {
     `<label><input type="radio" name="avatar" value="${escapeHTML(value)}" ${value === "person" ? "checked" : ""} /><span title="${escapeHTML(label)}">${escapeHTML(glyph)}</span></label>`
   ).join("");
 }
-renderAvatarPicker();
 
 const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+renderAvatarPicker();
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
 const getUser = id => users.find(user => user.id === id) || users[0] || { name: "Membro", color: "#7059d8" };
