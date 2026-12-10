@@ -1,142 +1,637 @@
-const seedUsers = [
-  { id: 1, name: "Você", email: "voce@familia.com", color: "#7059d8" },
-  { id: 2, name: "Ana", email: "ana@familia.com", color: "#ee7c55" },
-  { id: 3, name: "Carlos", email: "carlos@familia.com", color: "#4a9d91" }
-];
-const seedCards = [{ id: 1, name: "Nubank", digits: "4821" }, { id: 2, name: "Mercado Pago", digits: "9034" }];
-const seedExpenses = [
-  { id: 1, description: "Supermercado Bom Dia", amount: 284.90, date: "2026-11-17", userId: 1, cardId: 1, installments: 1 },
-  { id: 2, description: "Academia", amount: 149.90, date: "2026-11-15", userId: 2, cardId: 1, installments: 1 },
-  { id: 3, description: "Notebook", amount: 4200, date: "2026-11-10", userId: 3, cardId: 2, installments: 12 },
-  { id: 4, description: "Restaurante", amount: 186.40, date: "2026-11-08", userId: 1, cardId: 1, installments: 1 }
-];
-
-const readStore = (key, fallback) => {
-  try { const value = localStorage.getItem(key); return value ? JSON.parse(value) : fallback; }
-  catch { return fallback; }
-};
-let users = readStore("familyUsers", seedUsers).map((u, i) => ({ ...u, email: u.email || `${String(u.name || "membro").toLowerCase().replace(/\s+/g, ".")}@familia.com`, color: u.color || seedUsers[i % seedUsers.length].color }));
-let cards = readStore("familyCards", seedCards);
-let expenses = readStore("familyExpenses", seedExpenses);
-let importedRows = [];
+let users = [];
+let cards = [];
+let categories = [];
+let expenses = [];
+let budgets = [];
 let activeUser = null;
 let billMonth = new Date().toISOString().slice(0, 7);
+let dashboardCardId = "all";
+let importedRows = [];
 
-const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const avatarOptions = [
+  ["person", "Pessoa", "🧑"],
+  ["woman", "Mulher", "👩"],
+  ["man", "Homem", "👨"],
+  ["girl", "Menina", "👧"],
+  ["boy", "Menino", "👦"],
+  ["grandma", "Avó", "👵"],
+  ["grandpa", "Avô", "👴"],
+  ["baby", "Bebê", "👶"],
+  ["student", "Estudante", "🧑‍🎓"],
+  ["teacher", "Professor", "🧑‍🏫"],
+  ["worker", "Profissional", "🧑‍💼"],
+  ["doctor", "Médico", "🧑‍⚕️"],
+  ["nurse", "Enfermeiro", "🧑‍⚕️"],
+  ["cook", "Cozinheiro", "🧑‍🍳"],
+  ["artist", "Artista", "🧑‍🎨"],
+  ["pilot", "Piloto", "🧑‍✈️"],
+  ["astronaut", "Astronauta", "🧑‍🚀"],
+  ["scientist", "Cientista", "🧑‍🔬"],
+  ["farmer", "Agricultor", "🧑‍🌾"],
+  ["mechanic", "Mecânico", "🧑‍🔧"],
+  ["police", "Policial", "👮"],
+  ["firefighter", "Bombeiro", "🧑‍🚒"],
+  ["superhero", "Super-herói", "🦸"],
+  ["superheroine", "Super-heroína", "🦹"],
+  ["princess", "Princesa", "👸"],
+  ["prince", "Príncipe", "🤴"],
+  ["robot", "Robô", "🤖"],
+  ["fox", "Raposa", "🦊"],
+  ["panda", "Panda", "🐼"],
+  ["cat", "Gato", "🐱"],
+  ["dog", "Cachorro", "🐶"],
+  ["lion", "Leão", "🦁"],
+  ["bear", "Urso", "🐻"],
+  ["koala", "Coala", "🐨"],
+  ["rabbit", "Coelho", "🐰"],
+  ["monkey", "Macaco", "🐵"],
+  ["penguin", "Pinguim", "🐧"],
+  ["owl", "Coruja", "🦉"],
+  ["frog", "Sapo", "🐸"],
+  ["dragon", "Dragão", "🐲"],
+  ["unicorn", "Unicórnio", "🦄"]
+];
+const avatarGlyph = avatar => avatarOptions.find(option => option[0] === avatar)?.[2] || "🧑";
+function setAvatarSelection(avatar) {
+  document.querySelectorAll("#user-form [name=avatar]").forEach(input => {
+    input.checked = input.value === (avatar || "person");
+  });
+}
+function renderAvatarPicker() {
+  const picker = document.querySelector("#user-form .avatar-picker");
+  if (!picker) return;
+  picker.innerHTML = avatarOptions.map(([value, label, glyph]) =>
+    `<label><input type="radio" name="avatar" value="${escapeHTML(value)}" ${value === "person" ? "checked" : ""} /><span title="${escapeHTML(label)}">${escapeHTML(glyph)}</span></label>`
+  ).join("");
+}
+renderAvatarPicker();
+
+const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-const save = () => {
-  localStorage.setItem("familyUsers", JSON.stringify(users));
-  localStorage.setItem("familyCards", JSON.stringify(cards));
-  localStorage.setItem("familyExpenses", JSON.stringify(expenses));
-};
+const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
-const getUser = id => users.find(user => user.id == id) || users[0] || { name: "Membro", color: "#7059d8" };
-const getCard = id => cards.find(card => card.id == id) || { name: "Cartão", digits: "0000" };
-const monthLabel = month => {
-  const [year, value] = month.split("-").map(Number);
-  return new Date(year, value - 1, 1).toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+const getUser = id => users.find(user => user.id === id) || users[0] || { name: "Membro", color: "#7059d8" };
+const getCard = id => cards.find(card => card.id === id) || { name: "Cartão", digits: "0000" };
+const api = async (path, options = {}) => {
+  const response = await fetch(path, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) }
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || "Não foi possível concluir a ação.");
+  return body;
 };
 
 function installmentForMonth(expense, month) {
-  const monthsFromStart = (Number(month.slice(0, 4)) - Number(monthKey(expense.date).slice(0, 4))) * 12 + Number(month.slice(5, 7)) - Number(monthKey(expense.date).slice(5, 7));
-  if (monthsFromStart < 0 || monthsFromStart >= Number(expense.installments || 1)) return null;
+  const startYear = Number(monthKey(expense.date).slice(0, 4));
+  const startMonth = Number(monthKey(expense.date).slice(5, 7));
+  const targetYear = Number(month.slice(0, 4));
+  const targetMonth = Number(month.slice(5, 7));
+  const index = (targetYear - startYear) * 12 + targetMonth - startMonth;
   const count = Number(expense.installments || 1);
+  if (index < 0 || index >= count) return null;
   const portion = Math.round((Number(expense.amount) / count + Number.EPSILON) * 100) / 100;
-  const amount = monthsFromStart === count - 1 ? Math.round((Number(expense.amount) - portion * (count - 1) + Number.EPSILON) * 100) / 100 : portion;
-  return { number: monthsFromStart + 1, count, amount };
+  const amount = index === count - 1
+    ? Math.round((Number(expense.amount) - portion * (count - 1) + Number.EPSILON) * 100) / 100
+    : portion;
+  return { number: index + 1, count, amount };
 }
-function getMonthExpenses(month) {
-  return expenses.map(expense => ({ expense, installment: installmentForMonth(expense, month) })).filter(row => row.installment);
-}
-function renderOptions() {
-  document.querySelector("#expense-user").innerHTML = users.map(user => `<option value="${user.id}" ${activeUser && user.id === activeUser.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`).join("");
-  document.querySelector("#expense-card").innerHTML = cards.map(card => `<option value="${card.id}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`).join("");
-}
-function renderExpenseList(elementId, rows) {
-  const element = document.querySelector(`#${elementId}`);
-  if (!rows.length) { element.innerHTML = '<div class="empty">Nenhuma compra nesta fatura</div>'; return; }
-  element.innerHTML = rows.map(({ expense, installment }) => {
-    const user = getUser(expense.userId);
-    const card = getCard(expense.cardId);
-    const installmentText = installment.count > 1 ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela` : "À vista";
-    return `<div class="expense-item"><div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div><div class="expense-info"><strong>${escapeHTML(expense.description)}</strong><small>${escapeHTML(user.name)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small></div><div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small></div></div>`;
-  }).join("");
-}
-function renderDashboard() {
-  const rows = getMonthExpenses(billMonth);
-  const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
-  document.querySelector("#total-spend").textContent = money(total);
-  document.querySelector("#purchase-count").textContent = rows.length;
-  document.querySelector("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
-  document.querySelector("#card-count").textContent = cards.length;
-  document.querySelector("#page-title").textContent = "Visão geral";
-  const totals = users.map(user => ({ user, total: rows.filter(row => row.expense.userId == user.id).reduce((sum, row) => sum + row.installment.amount, 0) }));
-  const max = Math.max(...totals.map(row => row.total), 1);
-  document.querySelector("#user-chart").innerHTML = totals.length ? totals.map(row => `<div class="bar-row"><span>${escapeHTML(row.user.name)}</span><div class="bar"><div style="width:${row.total / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div><span class="bar-value">${money(row.total)}</span></div>`).join("") : '<div class="empty">Adicione membros para acompanhar os gastos.</div>';
-  renderExpenseList("recent-list", rows.slice().reverse().slice(0, 5));
-  renderExpenseList("all-expenses", rows.slice().reverse());
-}
-function renderCards() {
-  document.querySelector("#card-grid").innerHTML = cards.length ? cards.map((card, index) => `<article class="bank-card" style="background:${index % 2 ? "linear-gradient(135deg,#3a3a42,#16171b)" : "linear-gradient(135deg,#7059d8,#4e3aa2)"}"><small>CARTÃO FAMÍLIA</small><strong>${escapeHTML(card.name)}</strong><span class="digits">•••• •••• •••• ${escapeHTML(card.digits)}</span></article>`).join("") : '<div class="empty">Nenhum cartão cadastrado</div>';
-}
-function renderUsers() {
-  document.querySelector("#user-grid").innerHTML = users.map(user => {
-    const total = getMonthExpenses(billMonth).filter(row => row.expense.userId == user.id).reduce((sum, row) => sum + row.installment.amount, 0);
-    return `<article class="user-card"><div class="avatar" style="background:${escapeHTML(user.color)}">${escapeHTML(user.name.charAt(0).toUpperCase())}</div><div><strong>${escapeHTML(user.name)}</strong><small>${escapeHTML(user.email)} · ${money(total)} nesta fatura</small></div></article>`;
-  }).join("");
-}
-function render() { renderOptions(); renderDashboard(); renderCards(); renderUsers(); }
-function setActiveUser(user) {
-  activeUser = user;
-  document.querySelector("#login-screen").hidden = true;
-  document.querySelector("#app-shell").hidden = false;
-  document.querySelector("#sidebar-name").textContent = user.name;
-  document.querySelector("#sidebar-email").textContent = user.email;
-  document.querySelector("#sidebar-avatar").textContent = user.name.charAt(0).toUpperCase();
-  document.querySelector("#sidebar-avatar").style.background = user.color;
-  localStorage.setItem("familyActiveUser", String(user.id));
+
+const getMonthExpenses = month => expenses
+  .map(expense => ({ expense, installment: installmentForMonth(expense, month) }))
+  .filter(row => row.installment);
+
+function applySession(data) {
+  activeUser = data.user;
+  users = data.users || [];
+  cards = data.cards || [];
+  categories = data.categories || [];
+  expenses = data.expenses || [];
+  budgets = data.budgets || [];
+  $("#login-screen").hidden = true;
+  $("#app-shell").hidden = false;
+  $("#sidebar-name").textContent = activeUser.name;
+  $("#sidebar-email").textContent = activeUser.email;
+  $("#sidebar-avatar").textContent = avatarGlyph(activeUser.avatar);
+  $("#sidebar-avatar").style.background = activeUser.color;
   render();
 }
 
-document.querySelector("#login-form").addEventListener("submit", event => {
+function renderOptions() {
+  $("#expense-user").innerHTML = users.map(user =>
+    `<option value="${escapeHTML(user.id)}" ${user.id === activeUser?.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`
+  ).join("");
+  $("#expense-card").innerHTML = cards.map(card =>
+    `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
+  ).join("");
+  $("#expense-category").innerHTML = `<option value="">Sem categoria</option>` + categories.map(category =>
+    `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
+  ).join("");
+  $("#dashboard-card").innerHTML = `<option value="all">Todos os cartões</option>` + cards.map(card =>
+    `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
+  ).join("");
+  $("#dashboard-card").value = cards.some(card => card.id === dashboardCardId) ? dashboardCardId : "all";
+  $("#budget-category").innerHTML = `<option value="">Todas</option>` + categories.map(category =>
+    `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
+  ).join("");
+  $("#budget-user").innerHTML = `<option value="">Todos</option>` + users.map(user =>
+    `<option value="${escapeHTML(user.id)}">${escapeHTML(user.name)}</option>`
+  ).join("");
+}
+
+function renderExpenseList(elementId, rows) {
+  const element = $(`#${elementId}`);
+  if (!rows.length) {
+    element.innerHTML = '<div class="empty">Nenhuma compra nesta fatura</div>';
+    return;
+  }
+  element.innerHTML = rows.map(({ expense, installment }) => {
+    const user = getUser(expense.userId);
+    const card = getCard(expense.cardId);
+    const status = expense.status === "paid" ? "Paga" : expense.status === "closed" ? "Fechada" : "Planejada";
+    const installmentText = installment.count > 1
+      ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
+      : `${status} · À vista`;
+    return `<div class="expense-item">
+      <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
+      <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
+        <small>${escapeHTML(user.name)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small></div>
+      <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
+        <div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">Editar</button><button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button></div>
+      </div>
+    </div>`;
+  }).join("");
+  element.querySelectorAll("[data-expense-edit]").forEach(button => button.addEventListener("click", () => openExpenseEdit(button.dataset.expenseEdit)));
+  element.querySelectorAll("[data-expense-delete]").forEach(button => button.addEventListener("click", () => deleteExpense(button.dataset.expenseDelete)));
+}
+
+function renderDashboard() {
+  const monthRows = getMonthExpenses(billMonth);
+  const rows = dashboardCardId === "all"
+    ? monthRows
+    : monthRows.filter(row => row.expense.cardId === dashboardCardId);
+  const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
+  const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
+  $("#total-spend").previousElementSibling.textContent = selectedCard
+    ? `Total previsto — ${selectedCard.name}`
+    : "Total previsto nesta fatura";
+  $("#total-spend").textContent = money(total);
+  $("#purchase-count").textContent = rows.length;
+  $("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
+  $("#card-count").textContent = cards.length;
+  const totals = users.map(user => ({
+    user,
+    total: rows.filter(row => row.expense.userId === user.id).reduce((sum, row) => sum + row.installment.amount, 0)
+  }));
+  const max = Math.max(...totals.map(row => row.total), 1);
+  $("#user-chart").innerHTML = totals.length ? totals.map(row => `
+    <div class="bar-row"><span>${escapeHTML(row.user.name)}</span>
+      <div class="bar"><div style="width:${row.total / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div>
+      <span class="bar-value">${money(row.total)}</span>
+    </div>`).join("") : '<div class="empty">Adicione membros para acompanhar os gastos.</div>';
+  const cardTotals = cards.map(card => ({
+    card,
+    total: monthRows
+      .filter(row => row.expense.cardId === card.id)
+      .reduce((sum, row) => sum + row.installment.amount, 0)
+  }));
+  const cardMax = Math.max(...cardTotals.map(row => row.total), 1);
+  $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => `
+    <div class="bar-row card-bar-row">
+      <span>${escapeHTML(row.card.name)}</span>
+      <div class="bar"><div style="width:${row.total / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
+      <span class="bar-value">${money(row.total)}</span>
+    </div>`).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
+  renderExpenseList("recent-list", rows.slice().reverse().slice(0, 5));
+  renderExpenseList("all-expenses", rows.slice().reverse());
+}
+
+function renderCards() {
+  $("#card-grid").innerHTML = cards.length ? cards.map((card, index) => `
+    <article class="bank-card" style="background:${index % 2 ? "linear-gradient(135deg,#3a3a42,#16171b)" : "linear-gradient(135deg,#7059d8,#4e3aa2)"}">
+      <small>CARTÃO FAMÍLIA</small><strong>${escapeHTML(card.name)}</strong>
+      ${card.limitAmount ? `<span>Limite ${money(card.limitAmount)}</span>` : ""}
+      <span class="digits">•••• •••• •••• ${escapeHTML(card.digits)}</span>
+      ${activeUser?.role === "admin" ? `<div class="card-actions"><button type="button" data-card-edit="${escapeHTML(card.id)}">Editar</button><button type="button" data-card-delete="${escapeHTML(card.id)}">Excluir</button></div>` : ""}
+    </article>`).join("") : '<div class="empty">Nenhum cartão cadastrado</div>';
+  $("#card-grid").querySelectorAll("[data-card-edit]").forEach(button => button.addEventListener("click", () => openCardEdit(button.dataset.cardEdit)));
+  $("#card-grid").querySelectorAll("[data-card-delete]").forEach(button => button.addEventListener("click", () => deleteCard(button.dataset.cardDelete)));
+}
+
+function renderCategories() {
+  $("#category-grid").innerHTML = categories.length ? categories.map(category => `
+    <div class="management-item"><div><strong>${escapeHTML(category.name)}</strong><small>Categoria</small></div>
+      ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-category-edit="${escapeHTML(category.id)}">Editar</button><button type="button" class="text-action danger" data-category-delete="${escapeHTML(category.id)}">Excluir</button></div>` : ""}
+    </div>`).join("") : '<div class="empty">Nenhuma categoria cadastrada.</div>';
+  $("#category-grid").querySelectorAll("[data-category-edit]").forEach(button => button.addEventListener("click", () => openCategoryEdit(button.dataset.categoryEdit)));
+  $("#category-grid").querySelectorAll("[data-category-delete]").forEach(button => button.addEventListener("click", () => deleteCategory(button.dataset.categoryDelete)));
+}
+
+function renderBudgets() {
+  $("#budget-grid").innerHTML = budgets.length ? budgets.map(budget => {
+    const category = categories.find(item => item.id === budget.categoryId);
+    const user = users.find(item => item.id === budget.userId);
+    const scope = category?.name || user?.name || "Família inteira";
+    return `<div class="management-item"><div><strong>${money(budget.amount)}</strong><small>${budget.month} · ${escapeHTML(scope)}</small></div>
+      ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-budget-edit="${escapeHTML(budget.id)}">Editar</button><button type="button" class="text-action danger" data-budget-delete="${escapeHTML(budget.id)}">Excluir</button></div>` : ""}</div>`;
+  }).join("") : '<div class="empty">Nenhum orçamento cadastrado.</div>';
+  $("#budget-grid").querySelectorAll("[data-budget-edit]").forEach(button => button.addEventListener("click", () => openBudgetEdit(button.dataset.budgetEdit)));
+  $("#budget-grid").querySelectorAll("[data-budget-delete]").forEach(button => button.addEventListener("click", () => deleteBudget(button.dataset.budgetDelete)));
+}
+
+function renderUsers() {
+  $("#user-grid").innerHTML = users.map(user => {
+    const total = getMonthExpenses(billMonth).filter(row => row.expense.userId === user.id).reduce((sum, row) => sum + row.installment.amount, 0);
+    return `<article class="user-card"><div class="avatar" style="background:${escapeHTML(user.color)}">${escapeHTML(avatarGlyph(user.avatar))}</div>
+      <div><strong>${escapeHTML(user.name)}</strong><small>${escapeHTML(user.email)} · ${escapeHTML(user.role)} · ${money(total)} nesta fatura</small>
+        ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-user-edit="${escapeHTML(user.id)}">Editar</button>${user.id !== activeUser.id ? `<button type="button" class="text-action danger" data-user-delete="${escapeHTML(user.id)}">Excluir</button>` : ""}</div>` : ""}
+      </div></article>`;
+  }).join("");
+  $("#user-grid").querySelectorAll("[data-user-edit]").forEach(button => button.addEventListener("click", () => openUserEdit(button.dataset.userEdit)));
+  $("#user-grid").querySelectorAll("[data-user-delete]").forEach(button => button.addEventListener("click", () => deleteUser(button.dataset.userDelete)));
+}
+
+function render() {
+  const isAdmin = activeUser?.role === "admin";
+  $("#open-card").hidden = !isAdmin;
+  $("#open-user").hidden = !isAdmin;
+  $("#open-category").hidden = !isAdmin;
+  $("#open-budget").hidden = !isAdmin;
+  document.querySelector('[data-page="users"]').hidden = !isAdmin;
+  document.querySelector('[data-page="cards"]').hidden = false;
+  renderOptions();
+  renderDashboard();
+  renderCards();
+  renderCategories();
+  renderBudgets();
+  renderUsers();
+}
+
+async function refreshSession() {
+  const data = await api("/api/session");
+  applySession(data);
+}
+
+$("#login-form").addEventListener("submit", async event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
-  const email = String(form.get("email")).trim().toLowerCase();
-  const user = users.find(member => member.email.toLowerCase() === email);
-  if (!user || !form.get("password")) { document.querySelector("#login-error").textContent = "Não encontramos esse e-mail. Cadastre o membro ou tente um e-mail existente."; return; }
-  document.querySelector("#login-error").textContent = "";
-  setActiveUser(user);
+  try {
+    const data = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: form.get("email"), password: form.get("password") })
+    });
+    $("#login-error").textContent = "";
+    applySession(data);
+  } catch (error) {
+    $("#login-error").textContent = error.message;
+  }
 });
-document.querySelector("#logout").addEventListener("click", () => { localStorage.removeItem("familyActiveUser"); activeUser = null; document.querySelector("#app-shell").hidden = true; document.querySelector("#login-screen").hidden = false; });
+
+$("#open-signup").addEventListener("click", () => open("#signup-modal"));
+$("#signup-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  $("#signup-error").textContent = "";
+  const form = new FormData(event.currentTarget);
+  try {
+    const data = await api("/api/auth/signup", {
+      method: "POST",
+      body: JSON.stringify({
+        name: form.get("name"),
+        email: form.get("email"),
+        password: form.get("password"),
+        familyName: form.get("familyName"),
+        inviteCode: form.get("inviteCode")
+      })
+    });
+    event.currentTarget.reset();
+    $("#signup-modal").close();
+    applySession(data);
+  } catch (error) {
+    $("#signup-error").textContent = error.message;
+  }
+});
+
+$("#open-forgot-password").addEventListener("click", () => open("#forgot-password-modal"));
+$("#forgot-password-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  try {
+    await api("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify({ email: form.get("email") })
+    });
+    $("#forgot-password-modal").close();
+    alert("Se o e-mail estiver cadastrado, você receberá as instruções de recuperação.");
+  } catch (error) { alert(error.message); }
+});
+
+$("#reset-password-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const password = String(form.get("password"));
+  const confirmation = String(form.get("passwordConfirmation"));
+  if (password !== confirmation) {
+    $("#reset-password-error").textContent = "As senhas não coincidem.";
+    return;
+  }
+  try {
+    await api("/api/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify({ token: form.get("token"), password })
+    });
+    $("#reset-password-modal").close();
+    alert("Senha alterada com sucesso.");
+  } catch (error) {
+    $("#reset-password-error").textContent = error.message;
+  }
+});
+
+$("#logout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST", body: "{}" });
+  activeUser = null;
+  $("#app-shell").hidden = true;
+  $("#login-screen").hidden = false;
+});
 
 document.querySelectorAll(".nav-item").forEach(button => button.addEventListener("click", () => {
   document.querySelectorAll(".nav-item").forEach(item => item.classList.toggle("active", item === button));
   document.querySelectorAll(".page").forEach(page => page.classList.toggle("active", page.id === button.dataset.page));
   const titles = { dashboard: "Visão geral", expenses: "Compras", cards: "Cartões", users: "Usuários", invoice: "Importar fatura" };
-  document.querySelector("#page-title").textContent = titles[button.dataset.page];
+  $("#page-title").textContent = titles[button.dataset.page];
 }));
-document.querySelector("#bill-month").value = billMonth;
-document.querySelector("#bill-month").addEventListener("change", event => { if (event.target.value) { billMonth = event.target.value; render(); } });
-const open = selector => document.querySelector(selector).showModal();
-document.querySelector("#open-expense").addEventListener("click", () => open("#expense-modal"));
-document.querySelector("#open-card").addEventListener("click", () => open("#card-modal"));
-document.querySelector("#open-user").addEventListener("click", () => open("#user-modal"));
+
+$("#bill-month").value = billMonth;
+$("#bill-month").addEventListener("change", event => {
+  if (event.target.value) { billMonth = event.target.value; renderDashboard(); renderUsers(); }
+});
+$("#dashboard-card").addEventListener("change", event => {
+  dashboardCardId = event.target.value;
+  renderDashboard();
+});
+
+const open = selector => $(selector).showModal();
+function openExpenseCreate() {
+  $("#expense-form").reset();
+  $("#expense-form [name=id]").value = "";
+  $("#expense-modal-title").textContent = "Nova compra";
+  $("#expense-submit").textContent = "Salvar compra";
+  $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
+  open("#expense-modal");
+}
+function openExpenseEdit(id) {
+  const expense = expenses.find(item => item.id === id);
+  if (!expense) return;
+  $("#expense-form [name=id]").value = expense.id;
+  $("#expense-form [name=description]").value = expense.description;
+  $("#expense-form [name=amount]").value = expense.amount;
+  $("#expense-form [name=date]").value = expense.date;
+  $("#expense-form [name=user]").value = expense.userId;
+  $("#expense-form [name=card]").value = expense.cardId;
+  $("#expense-form [name=category]").value = expense.categoryId || "";
+  $("#expense-form [name=status]").value = expense.status || "planned";
+  $("#expense-form [name=installments]").value = String(expense.installments || 1);
+  $("#expense-modal-title").textContent = "Editar compra";
+  $("#expense-submit").textContent = "Salvar alterações";
+  open("#expense-modal");
+}
+async function deleteExpense(id) {
+  if (!confirm("Excluir esta compra?")) return;
+  try {
+    await api(`/api/expenses/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+}
+$("#open-expense").addEventListener("click", openExpenseCreate);
+function openCardCreate() {
+  $("#card-form").reset();
+  $("#card-form [name=id]").value = "";
+  $("#card-modal-title").textContent = "Novo cartão";
+  $("#card-submit").textContent = "Adicionar cartão";
+  open("#card-modal");
+}
+function openCardEdit(id) {
+  const card = cards.find(item => item.id === id);
+  if (!card) return;
+  $("#card-form [name=id]").value = card.id;
+  $("#card-form [name=name]").value = card.name;
+  $("#card-form [name=digits]").value = card.digits;
+  $("#card-form [name=limitAmount]").value = card.limitAmount || "";
+  $("#card-form [name=closingDay]").value = card.closingDay || "";
+  $("#card-form [name=dueDay]").value = card.dueDay || "";
+  $("#card-modal-title").textContent = "Editar cartão";
+  $("#card-submit").textContent = "Salvar alterações";
+  open("#card-modal");
+}
+async function deleteCard(id) {
+  if (!confirm("Excluir este cartão? Compras vinculadas podem impedir a exclusão.")) return;
+  try {
+    await api(`/api/cards/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+}
+$("#open-card").addEventListener("click", openCardCreate);
+function openCategoryCreate() {
+  $("#category-form").reset();
+  $("#category-form [name=id]").value = "";
+  $("#category-modal-title").textContent = "Nova categoria";
+  $("#category-submit").textContent = "Adicionar categoria";
+  open("#category-modal");
+}
+function openCategoryEdit(id) {
+  const category = categories.find(item => item.id === id);
+  if (!category) return;
+  $("#category-form [name=id]").value = category.id;
+  $("#category-form [name=name]").value = category.name;
+  $("#category-form [name=color]").value = category.color;
+  $("#category-modal-title").textContent = "Editar categoria";
+  $("#category-submit").textContent = "Salvar alterações";
+  open("#category-modal");
+}
+async function deleteCategory(id) {
+  if (!confirm("Excluir esta categoria?")) return;
+  try {
+    await api(`/api/categories/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+}
+$("#open-category").addEventListener("click", openCategoryCreate);
+function openBudgetCreate() {
+  $("#budget-form").reset();
+  $("#budget-form [name=id]").value = "";
+  $("#budget-form [name=month]").value = billMonth;
+  $("#budget-modal-title").textContent = "Novo orçamento";
+  $("#budget-submit").textContent = "Salvar orçamento";
+  open("#budget-modal");
+}
+function openBudgetEdit(id) {
+  const budget = budgets.find(item => item.id === id);
+  if (!budget) return;
+  $("#budget-form [name=id]").value = budget.id;
+  $("#budget-form [name=month]").value = budget.month;
+  $("#budget-form [name=amount]").value = budget.amount;
+  $("#budget-form [name=category]").value = budget.categoryId || "";
+  $("#budget-form [name=user]").value = budget.userId || "";
+  $("#budget-modal-title").textContent = "Editar orçamento";
+  $("#budget-submit").textContent = "Salvar alterações";
+  open("#budget-modal");
+}
+async function deleteBudget(id) {
+  if (!confirm("Excluir este orçamento?")) return;
+  try {
+    await api(`/api/budgets/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+}
+$("#open-budget").addEventListener("click", openBudgetCreate);
+function openUserCreate() {
+  $("#user-form").reset();
+  $("#user-form [name=id]").value = "";
+  $("#user-form [name=email]").disabled = false;
+  setAvatarSelection("person");
+  $("#invite-section").hidden = false;
+  $("#invite-result").value = "";
+  $("#invite-code").textContent = "";
+  $("#user-modal-title").textContent = "Novo membro";
+  $("#user-submit").textContent = "Adicionar membro";
+  open("#user-modal");
+}
+function openUserEdit(id) {
+  const user = users.find(item => item.id === id);
+  if (!user) return;
+  $("#invite-section").hidden = true;
+  $("#user-form [name=id]").value = user.id;
+  $("#user-form [name=name]").value = user.name;
+  $("#user-form [name=email]").value = user.email;
+  $("#user-form [name=email]").disabled = true;
+  $("#user-form [name=role]").value = user.role;
+  $("#user-form [name=color]").value = user.color;
+  setAvatarSelection(user.avatar);
+  $("#user-modal-title").textContent = "Editar membro";
+  $("#user-submit").textContent = "Salvar alterações";
+  open("#user-modal");
+}
+async function deleteUser(id) {
+  if (!confirm("Excluir este membro?")) return;
+  try {
+    await api(`/api/users/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+}
+$("#open-user").addEventListener("click", openUserCreate);
+$("#generate-invite").addEventListener("click", async () => {
+  try {
+    const invitation = await api("/api/invitations", {
+      method: "POST",
+      body: JSON.stringify({ role: $("#invite-role").value })
+    });
+    $("#invite-result").value = invitation.link;
+    $("#invite-code").textContent = `Código: ${invitation.code}`;
+    $("#invite-help").textContent = "Convite válido por 7 dias.";
+  } catch (error) { alert(error.message); }
+});
 document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
 
-document.querySelector("#expense-form").addEventListener("submit", event => {
+$("#expense-form").addEventListener("submit", async event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
-  expenses.push({ id: Date.now(), description: String(form.get("description")).trim(), amount: Number(form.get("amount")), date: form.get("date"), userId: Number(form.get("user")), cardId: Number(form.get("card")), installments: Number(form.get("installments")) });
-  save(); event.currentTarget.reset(); document.querySelector('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10); document.querySelector("#expense-modal").close(); render();
+  const id = form.get("id");
+  try {
+    await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({
+        description: form.get("description"),
+        amount: Number(form.get("amount")),
+        date: form.get("date"),
+        userId: form.get("user"),
+        cardId: form.get("card"),
+        categoryId: form.get("category") || null,
+        status: form.get("status"),
+        installments: Number(form.get("installments"))
+      })
+    });
+    event.currentTarget.reset();
+    $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
+    $("#expense-modal").close();
+    await refreshSession();
+  } catch (error) { alert(error.message); }
 });
-document.querySelector("#card-form").addEventListener("submit", event => {
-  event.preventDefault(); const form = new FormData(event.currentTarget);
-  cards.push({ id: Date.now(), name: String(form.get("name")).trim(), digits: String(form.get("digits")) }); save(); event.currentTarget.reset(); document.querySelector("#card-modal").close(); render();
+
+$("#card-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const id = form.get("id");
+  try {
+    await api(id ? `/api/cards/${encodeURIComponent(id)}` : "/api/cards", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({
+        name: form.get("name"),
+        digits: form.get("digits"),
+        limitAmount: form.get("limitAmount") ? Number(form.get("limitAmount")) : null,
+        closingDay: form.get("closingDay") ? Number(form.get("closingDay")) : null,
+        dueDay: form.get("dueDay") ? Number(form.get("dueDay")) : null
+      })
+    });
+    event.currentTarget.reset();
+    $("#card-modal").close();
+    await refreshSession();
+  } catch (error) { alert(error.message); }
 });
-document.querySelector("#user-form").addEventListener("submit", event => {
-  event.preventDefault(); const form = new FormData(event.currentTarget); const email = String(form.get("email")).trim().toLowerCase();
-  if (users.some(user => user.email.toLowerCase() === email)) { alert("Este e-mail já está cadastrado."); return; }
-  users.push({ id: Date.now(), name: String(form.get("name")).trim(), email, color: form.get("color") }); save(); event.currentTarget.reset(); document.querySelector("#user-modal").close(); render();
+
+$("#user-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const id = form.get("id");
+  try {
+    await api(id ? `/api/users/${encodeURIComponent(id)}` : "/api/users", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({
+        name: form.get("name"),
+        email: form.get("email") || undefined,
+        color: form.get("color"),
+        avatar: form.get("avatar"),
+        password: "demo123",
+        role: form.get("role")
+      })
+    });
+    event.currentTarget.reset();
+    $("#user-modal").close();
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+});
+
+$("#category-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const id = form.get("id");
+  try {
+    await api(id ? `/api/categories/${encodeURIComponent(id)}` : "/api/categories", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({ name: form.get("name"), color: form.get("color") })
+    });
+    event.currentTarget.reset();
+    $("#category-modal").close();
+    await refreshSession();
+  } catch (error) { alert(error.message); }
+});
+
+$("#budget-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const id = form.get("id");
+  try {
+    await api(id ? `/api/budgets/${encodeURIComponent(id)}` : "/api/budgets", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({
+        month: form.get("month"),
+        amount: Number(form.get("amount")),
+        categoryId: form.get("category") || null,
+        userId: form.get("user") || null
+      })
+    });
+    event.currentTarget.reset();
+    $("#budget-modal").close();
+    await refreshSession();
+  } catch (error) { alert(error.message); }
 });
 
 function parseAmount(value) {
@@ -145,22 +640,50 @@ function parseAmount(value) {
   const amount = Number(text);
   return Number.isFinite(amount) ? Math.abs(amount) : 0;
 }
-function parseCSV(text) {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim());
-  if (lines.length < 2) return [];
-  const delimiter = (lines[0].match(/;/g) || []).length > (lines[0].match(/,/g) || []).length ? ";" : ",";
-  const split = line => { const result = []; let value = "", quoted = false; for (let i = 0; i < line.length; i++) { const char = line[i]; if (char === '"') { if (quoted && line[i + 1] === '"') { value += '"'; i++; } else quoted = !quoted; } else if (char === delimiter && !quoted) { result.push(value.trim()); value = ""; } else value += char; } result.push(value.trim()); return result; };
-  const header = split(lines[0]).map(value => value.toLowerCase());
-  const find = (columns, terms, fallback) => { const index = header.findIndex(name => terms.some(term => name.includes(term))); return index >= 0 ? columns[index] : columns[fallback]; };
-  return lines.slice(1).map(line => { const columns = split(line); const description = find(columns, ["descr", "estabele", "loja", "merchant", "compra", "lançamento"], 0); const amount = find(columns, ["valor", "amount", "total"], 1); const date = find(columns, ["data", "date"], 2); const installments = find(columns, ["parcela", "installment"], -1); return { description: description || "Compra importada", amount: parseAmount(amount), date: normalizeDate(date), installments: parseInstallments(installments), checked: true }; }).filter(row => row.amount > 0);
-}
+
 function normalizeDate(value) {
   const text = String(value || "").trim();
   const br = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
   if (br) return `${br[3].length === 2 ? `20${br[3]}` : br[3]}-${br[2].padStart(2, "0")}-${br[1].padStart(2, "0")}`;
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : `${billMonth}-01`;
 }
-function parseInstallments(value) { const match = String(value || "").match(/(\d+)\s*(?:\/|de)\s*(\d+)/i); return match ? Number(match[2]) : 1; }
+
+function parseInstallments(value) {
+  const match = String(value || "").match(/(\d+)\s*(?:\/|de)\s*(\d+)/i);
+  return match ? Number(match[2]) : 1;
+}
+
+function parseCSV(text) {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) return [];
+  const delimiter = (lines[0].match(/;/g) || []).length > (lines[0].match(/,/g) || []).length ? ";" : ",";
+  const split = line => {
+    const result = []; let value = ""; let quoted = false;
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      if (char === '"') {
+        if (quoted && line[i + 1] === '"') { value += '"'; i++; } else quoted = !quoted;
+      } else if (char === delimiter && !quoted) { result.push(value.trim()); value = ""; }
+      else value += char;
+    }
+    result.push(value.trim());
+    return result;
+  };
+  const header = split(lines[0]).map(value => value.toLowerCase());
+  const find = (columns, terms, fallback) => {
+    const index = header.findIndex(name => terms.some(term => name.includes(term)));
+    return index >= 0 ? columns[index] : columns[fallback];
+  };
+  return lines.slice(1).map(line => {
+    const columns = split(line);
+    const description = find(columns, ["descr", "estabele", "loja", "merchant", "compra", "lançamento"], 0);
+    const amount = find(columns, ["valor", "amount", "total"], 1);
+    const date = find(columns, ["data", "date"], 2);
+    const installments = find(columns, ["parcela", "installment"], -1);
+    return { description: description || "Compra importada", amount: parseAmount(amount), date: normalizeDate(date), installments: parseInstallments(installments), checked: true };
+  }).filter(row => row.amount > 0);
+}
+
 function parsePdfLines(lines) {
   const rows = [];
   for (const raw of lines) {
@@ -174,48 +697,102 @@ function parsePdfLines(lines) {
   }
   return rows;
 }
+
 function renderImportedRows() {
-  const container = document.querySelector("#import-list");
-  document.querySelector("#import-selected").disabled = !importedRows.some(row => row.checked);
-  if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente. Confira o arquivo ou importe um CSV.</div>'; return; }
-  container.innerHTML = importedRows.map((row, index) => `<div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label><div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"} · revisar dados</small></div><div class="expense-amount"><strong>${money(row.amount)}</strong><select data-owner="${index}" aria-label="Responsável">${users.map(user => `<option value="${user.id}" ${activeUser && user.id === activeUser.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`).join("")}</select></div></div>`).join("");
-  container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => { importedRows[Number(input.dataset.row)].checked = input.checked; renderImportedRows(); }));
-  container.querySelectorAll("[data-owner]").forEach(input => input.addEventListener("change", () => { importedRows[Number(input.dataset.owner)].userId = Number(input.value); }));
+  const container = $("#import-list");
+  $("#import-selected").disabled = !importedRows.some(row => row.checked);
+  if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>'; return; }
+  container.innerHTML = importedRows.map((row, index) => `
+    <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"}</small></div>
+      <div class="expense-amount"><strong>${money(row.amount)}</strong><select data-owner="${index}" aria-label="Responsável">${users.map(user => `<option value="${escapeHTML(user.id)}" ${activeUser && user.id === activeUser.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`).join("")}</select></div>
+    </div>`).join("");
+  container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
+    importedRows[Number(input.dataset.row)].checked = input.checked;
+    renderImportedRows();
+  }));
+  container.querySelectorAll("[data-owner]").forEach(input => input.addEventListener("change", () => {
+    importedRows[Number(input.dataset.owner)].userId = input.value;
+  }));
 }
-document.querySelector("#invoice-file").addEventListener("change", async event => {
-  const file = event.target.files?.[0]; if (!file) return;
-  document.querySelector("#file-name").textContent = `Analisando ${file.name}…`;
-  document.querySelector("#import-list").innerHTML = '<div class="empty">Leitura automática em andamento…</div>';
+
+$("#invoice-file").addEventListener("change", async event => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
-    if (file.name.toLowerCase().endsWith(".csv") || file.name.toLowerCase().endsWith(".txt")) importedRows = parseCSV(await file.text());
+    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text());
     else if (window.pdfjsLib) {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
       const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
       const lines = [];
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-        const page = await pdf.getPage(pageNumber); const content = await page.getTextContent();
-        let line = "", previousY = null;
-        for (const item of content.items) { const y = item.transform?.[5]; if (previousY !== null && Math.abs(y - previousY) > 3) { lines.push(line); line = ""; } line += `${item.str} `; previousY = y; }
+        const page = await pdf.getPage(pageNumber);
+        const content = await page.getTextContent();
+        let line = ""; let previousY = null;
+        for (const item of content.items) {
+          const y = item.transform?.[5];
+          if (previousY !== null && Math.abs(y - previousY) > 3) { lines.push(line); line = ""; }
+          line += `${item.str} `; previousY = y;
+        }
         if (line) lines.push(line);
       }
       importedRows = parsePdfLines(lines);
-      if (!importedRows.length) document.querySelector("#import-list").innerHTML = '<div class="empty">O PDF não apresentou texto de compras legível. PDFs digitalizados e layouts diferentes podem exigir OCR/IA no servidor. Tente CSV ou confira manualmente.</div>';
-    } else throw new Error("Leitor de PDF indisponível. Tente um arquivo CSV.");
-    document.querySelector("#file-name").textContent = file.name;
+    } else throw new Error("Leitor de PDF indisponível.");
+    $("#file-name").textContent = file.name;
     renderImportedRows();
   } catch (error) {
-    importedRows = []; document.querySelector("#file-name").textContent = file.name;
-    document.querySelector("#import-list").innerHTML = `<div class="empty">Não foi possível ler o arquivo: ${escapeHTML(error.message)}. Tente CSV ou revise o PDF.</div>`;
-    document.querySelector("#import-selected").disabled = true;
+    importedRows = [];
+    $("#file-name").textContent = file.name;
+    $("#import-list").innerHTML = `<div class="empty">Não foi possível ler: ${escapeHTML(error.message)}</div>`;
   }
 });
-document.querySelector("#import-selected").addEventListener("click", () => {
+
+$("#import-selected").addEventListener("click", async () => {
   const selected = importedRows.filter(row => row.checked);
-  if (!selected.length || !cards.length) { alert("Cadastre um cartão antes de importar compras."); return; }
-  selected.forEach((row, index) => expenses.push({ id: Date.now() + index, description: row.description, amount: row.amount, date: row.date, userId: row.userId || activeUser?.id || users[0]?.id, cardId: cards[0].id, installments: row.installments || 1 }));
-  save(); importedRows = []; document.querySelector("#invoice-file").value = ""; document.querySelector("#file-name").textContent = "Compras importadas. Selecione outra fatura para continuar."; document.querySelector("#import-list").innerHTML = '<div class="empty">Importação concluída. Consulte as compras na fatura correspondente.</div>'; document.querySelector("#import-selected").disabled = true; render();
+  if (!selected.length) return;
+  if (!cards.length) { alert("Cadastre um cartão antes de importar compras."); return; }
+  try {
+    for (const row of selected) {
+      await api("/api/expenses", {
+        method: "POST",
+        body: JSON.stringify({
+          description: row.description,
+          amount: row.amount,
+          date: row.date,
+          userId: row.userId || activeUser.id,
+          cardId: cards[0].id,
+          installments: row.installments || 1,
+          status: "planned"
+        })
+      });
+    }
+    importedRows = [];
+    $("#invoice-file").value = "";
+    $("#file-name").textContent = "Compras importadas.";
+    $("#import-list").innerHTML = '<div class="empty">Importação concluída.</div>';
+    $("#import-selected").disabled = true;
+    await refreshSession();
+  } catch (error) { alert(error.message); }
 });
 
-document.querySelector('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
-const rememberedUser = users.find(user => String(user.id) === localStorage.getItem("familyActiveUser"));
-if (rememberedUser) setActiveUser(rememberedUser);
+$('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
+$("#bill-month").value = billMonth;
+
+const inviteCode = new URLSearchParams(window.location.search).get("invite");
+if (inviteCode) {
+  $("#signup-modal").querySelector('[name=inviteCode]').value = inviteCode;
+  $("#family-name-field").hidden = true;
+  open("#signup-modal");
+}
+
+const resetToken = new URLSearchParams(window.location.search).get("reset");
+if (resetToken) {
+  $("#reset-password-form [name=token]").value = resetToken;
+  open("#reset-password-modal");
+}
+
+refreshSession().catch(() => {
+  $("#login-screen").hidden = false;
+  $("#app-shell").hidden = true;
+});

@@ -1,0 +1,22 @@
+{
+  "name": "familia-cartoes",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env scripts/validate-production.js && node --env-file-if-exists=.env server.js",
+    "dev": "node --env-file-if-exists=.env --watch server.js",
+    "test": "node --test",
+    "migrate:postgres": "node --env-file-if-exists=.env scripts/migrate-to-postgres.js",
+    "backup:postgres": "node --env-file-if-exists=.env scripts/backup-postgres.js",
+    "restore:postgres": "node --env-file-if-exists=.env scripts/restore-postgres.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "nodemailer": "^10.6.6",
+    "pg": "^8.16.3"
+  }
+}

@@ -1,0 +1,520 @@
+import express from "express";
+import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import crypto from "node:crypto";
+import bcrypt from "bcryptjs";
+import nodemailer from "nodemailer";
+import { db, databaseType } from "./db.js";
+
+const app = express();
+app.disable("x-powered-by");
+app.use(helmet({
+  contentSecurityPolicy: process.env.NODE_ENV === "production" ? {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "https://cdnjs.cloudflare.com"],
+      workerSrc: ["'self'", "https://cdnjs.cloudflare.com", "blob:"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", "data:"],
+      connectSrc: ["'self'"]
+    }
+  } : false
+}));
+app.use(express.json({ limit: "1mb" }));
+app.use(cookieParser());
+app.use(express.static(process.cwd()));
+
+const loginAttempts = new Map();
+
+const cleanupExpiredData = async () => {
+  const now = new Date().toISOString();
+  await db.run("DELETE FROM sessions WHERE expires_at <= ?", [now]);
+  await db.run("DELETE FROM password_reset_tokens WHERE expires_at <= ?", [now]);
+  await db.run("DELETE FROM family_invitations WHERE expires_at <= ? AND used_by IS NULL", [now]);
+  const cutoff = Date.now() - 15 * 60 * 1000;
+  for (const [key, attempt] of loginAttempts) {
+    if (attempt.startedAt < cutoff) loginAttempts.delete(key);
+  }
+};
+cleanupExpiredData();
+setInterval(cleanupExpiredData, 15 * 60 * 1000).unref();
+
+app.get("/api/health", async (req, res) => {
+  try {
+    await db.get("SELECT 1 AS health");
+    res.json({
+      status: "ok",
+      production: process.env.NODE_ENV === "production",
+      demoData: process.env.SEED_DEMO_DATA === "true",
+      database: databaseType
+    });
+  } catch (error) {
+    res.status(503).json({ status: "unavailable", database: databaseType });
+  }
+});
+
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV !== "production") return next();
+  if (!["POST", "PATCH", "DELETE", "PUT"].includes(req.method)) return next();
+  const origin = req.get("origin");
+  if (!origin) return next();
+  const allowedOrigin = process.env.APP_URL || `http://${req.get("host")}`;
+  if (origin !== allowedOrigin) return res.status(403).json({ error: "Origem não autorizada." });
+  next();
+});
+
+const getSessionUser = async req => {
+  const sessionId = req.cookies?.session;
+  if (!sessionId) return null;
+  const session = await db.get("SELECT * FROM sessions WHERE id = ?", [sessionId]);
+  if (!session || new Date(session.expires_at) <= new Date()) return null;
+  return await db.get("SELECT id, family_id, name, email, role, color, avatar FROM users WHERE id = ?", [session.user_id]) || null;
+};
+
+const requireAuth = async (req, res, next) => {
+  const user = await getSessionUser(req);
+  if (!user) return res.status(401).json({ error: "Não autenticado." });
+  req.user = user;
+  next();
+};
+
+const requireAdmin = (req, res, next) => {
+  if (req.user.role !== "admin") return res.status(403).json({ error: "Permissão negada." });
+  next();
+};
+
+const publicUser = user => ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  color: user.color,
+  avatar: user.avatar || "person"
+});
+
+const familyStatement = async (familyId, requester) => {
+  const users = requester.role === "admin"
+    ? await db.all("SELECT id, name, email, role, color, avatar FROM users WHERE family_id = ?", [familyId])
+    : [publicUser(requester)];
+  const cards = await db.all("SELECT id, name, digits, limit_amount AS \"limitAmount\", closing_day AS \"closingDay\", due_day AS \"dueDay\" FROM cards WHERE family_id = ?", [familyId]);
+  const categories = await db.all("SELECT id, name, color FROM categories WHERE family_id = ?", [familyId]);
+  const expenseRows = requester.role === "admin"
+    ? await db.all(`
+        SELECT id, description, amount, purchase_date AS date, user_id AS "userId",
+               card_id AS "cardId", category_id AS "categoryId", installments, status
+        FROM expenses WHERE family_id = ?
+      `, [familyId])
+    : await db.all(`
+        SELECT id, description, amount, purchase_date AS date, user_id AS "userId",
+               card_id AS "cardId", category_id AS "categoryId", installments, status
+        FROM expenses WHERE family_id = ? AND user_id = ?
+      `, [familyId, requester.id]);
+  const budgets = requester.role === "admin"
+    ? await db.all(`
+        SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount
+        FROM budgets WHERE family_id = ?
+      `, [familyId])
+    : [];
+  return { users, cards, categories, expenses: expenseRows, budgets };
+};
+
+app.post("/api/auth/login", async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const password = String(req.body.password || "");
+  if (!email || !password) return res.status(400).json({ error: "E-mail e senha são obrigatórios." });
+  const attemptKey = `${req.ip}:${email}`;
+  const attempt = loginAttempts.get(attemptKey);
+  if (attempt?.count >= 10) {
+    return res.status(429).json({ error: "Muitas tentativas. Aguarde alguns minutos." });
+  }
+  const user = await db.get("SELECT * FROM users WHERE email = ?", [email]);
+  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+    loginAttempts.set(attemptKey, {
+      count: (attempt?.count || 0) + 1,
+      startedAt: attempt?.startedAt || Date.now()
+    });
+    return res.status(401).json({ error: "E-mail ou senha inválidos." });
+  }
+  loginAttempts.delete(attemptKey);
+  const sessionId = crypto.randomUUID();
+  await db.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
+    sessionId,
+    user.id,
+    new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+  ]);
+  res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
+  res.json({ user: publicUser(user), ...(await familyStatement(user.family_id, user)) });
+});
+
+app.post("/api/auth/signup", async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const password = String(req.body.password || "");
+  const inviteCode = String(req.body.inviteCode || "").trim();
+  if (!name || !email || password.length < 8) {
+    return res.status(400).json({ error: "Nome, e-mail e uma senha de pelo menos 8 caracteres são obrigatórios." });
+  }
+  if (await db.get("SELECT id FROM users WHERE email = ?", [email])) {
+    return res.status(409).json({ error: "Este e-mail já está cadastrado." });
+  }
+
+  let familyId;
+  let role = "admin";
+  if (inviteCode) {
+    const invitation = await db.get("SELECT * FROM family_invitations WHERE code = ?", [inviteCode]);
+    if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
+      return res.status(400).json({ error: "Convite inválido ou expirado." });
+    }
+    familyId = invitation.family_id;
+    role = invitation.role === "admin" ? "admin" : "member";
+  } else {
+    familyId = crypto.randomUUID();
+    await db.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", [
+      familyId,
+      req.body.familyName?.trim() || `${name} e família`,
+      new Date().toISOString()
+    ]);
+  }
+
+  const userId = crypto.randomUUID();
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    userId,
+    familyId,
+    name,
+    email,
+    bcrypt.hashSync(password, 12),
+    role,
+    req.body.color || "#7059d8",
+    req.body.avatar || "person",
+    new Date().toISOString()
+  ]);
+
+  if (inviteCode) {
+    await db.run("UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ?", [
+      userId,
+      new Date().toISOString(),
+      inviteCode
+    ]);
+  }
+
+  const user = await db.get("SELECT * FROM users WHERE id = ?", [userId]);
+  const sessionId = crypto.randomUUID();
+  await db.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
+    sessionId,
+    user.id,
+    new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+  ]);
+  res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
+  res.status(201).json({ user: publicUser(user), ...(await familyStatement(user.family_id, user)) });
+});
+
+app.post("/api/auth/logout", requireAuth, async (req, res) => {
+  await db.run("DELETE FROM sessions WHERE id = ?", [req.cookies.session]);
+  res.clearCookie("session");
+  res.json({ ok: true });
+});
+
+const sendPasswordResetEmail = async (email, token) => {
+  if (!process.env.SMTP_HOST) {
+    if (process.env.NODE_ENV !== "production") {
+      console.log(`Link de recuperação: ${process.env.APP_URL || "http://localhost:3000"}?reset=${token}`);
+    }
+    return;
+  }
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: process.env.SMTP_SECURE === "true",
+    auth: process.env.SMTP_USER ? {
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS
+    } : undefined
+  });
+  await transporter.sendMail({
+    from: process.env.SMTP_FROM || process.env.SMTP_USER,
+    to: email,
+    subject: "Recuperação de senha - Família Cartões",
+    text: `Use este link para definir uma nova senha: ${process.env.APP_URL || "http://localhost:3000"}?reset=${token}\n\nO link expira em 1 hora.`
+  });
+};
+
+app.post("/api/auth/forgot-password", async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const user = await db.get("SELECT * FROM users WHERE email = ?", [email]);
+  if (user) {
+    const token = crypto.randomBytes(32).toString("hex");
+    await db.run("INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)", [
+      token,
+      user.id,
+      new Date(Date.now() + 60 * 60 * 1000).toISOString()
+    ]);
+    try {
+      await sendPasswordResetEmail(email, token);
+    } catch (error) {
+      console.error("Falha ao enviar e-mail de recuperação:", error);
+      await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [token]);
+    }
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/auth/reset-password", async (req, res) => {
+  const token = String(req.body.token || "");
+  const password = String(req.body.password || "");
+  if (password.length < 8) return res.status(400).json({ error: "A senha deve ter pelo menos 8 caracteres." });
+  const reset = await db.get("SELECT * FROM password_reset_tokens WHERE token = ?", [token]);
+  if (!reset || new Date(reset.expires_at) <= new Date()) return res.status(400).json({ error: "Link inválido ou expirado." });
+  await db.run("UPDATE users SET password_hash = ? WHERE id = ?", [bcrypt.hashSync(password, 12), reset.user_id]);
+  await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [token]);
+  res.json({ ok: true });
+});
+
+app.get("/api/session", requireAuth, async (req, res) => {
+  res.json({ user: publicUser(req.user), ...(await familyStatement(req.user.family_id, req.user)) });
+});
+
+app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const role = req.body.role === "admin" ? "admin" : "member";
+  const password = String(req.body.password || "demo123");
+  if (!name || !email) return res.status(400).json({ error: "Nome e e-mail são obrigatórios." });
+  if (await db.get("SELECT id FROM users WHERE email = ?", [email])) return res.status(409).json({ error: "Este e-mail já está cadastrado." });
+  const id = crypto.randomUUID();
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [id, req.user.family_id, name, email, bcrypt.hashSync(password, 12), role, req.body.color || "#7059d8", req.body.avatar || "person", new Date().toISOString()]);
+  res.status(201).json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [id])));
+});
+
+app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
+  const code = crypto.randomBytes(6).toString("base64url");
+  const role = req.body.role === "admin" ? "admin" : "member";
+  const now = new Date();
+  await db.run(`
+    INSERT INTO family_invitations (code, family_id, role, created_by, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `, [
+    code,
+    req.user.family_id,
+    role,
+    req.user.id,
+    new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    now.toISOString()
+  ]);
+  res.status(201).json({
+    code,
+    link: `${process.env.APP_URL || "http://localhost:3000"}?invite=${encodeURIComponent(code)}`,
+    expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString()
+  });
+});
+
+app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
+  const user = await db.get("SELECT * FROM users WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!user) return res.status(404).json({ error: "Membro não encontrado." });
+  await db.run("UPDATE users SET name = ?, color = ?, avatar = ?, role = ? WHERE id = ?", [
+    req.body.name?.trim() || user.name,
+    req.body.color || user.color,
+    req.body.avatar || user.avatar || "person",
+    req.body.role === "admin" ? "admin" : "member",
+    user.id
+  ]);
+  res.json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [user.id])));
+});
+
+app.delete("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
+  if (req.params.id === req.user.id) return res.status(400).json({ error: "Você não pode remover a própria conta." });
+  const result = await db.run("DELETE FROM users WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!result.changes) return res.status(404).json({ error: "Membro não encontrado." });
+  res.json({ ok: true });
+});
+
+app.post("/api/cards", requireAuth, requireAdmin, async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  const digits = String(req.body.digits || "").replace(/\D/g, "").slice(-4);
+  if (!name || !/^\d{4}$/.test(digits)) return res.status(400).json({ error: "Nome e quatro dígitos são obrigatórios." });
+  const id = crypto.randomUUID();
+  await db.run(`
+    INSERT INTO cards (id, family_id, name, digits, limit_amount, closing_day, due_day, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `, [id, req.user.family_id, name, digits, Number(req.body.limitAmount) || null, Number(req.body.closingDay) || null, Number(req.body.dueDay) || null, new Date().toISOString()]);
+  res.status(201).json(await db.get('SELECT id, name, digits, limit_amount AS "limitAmount", closing_day AS "closingDay", due_day AS "dueDay" FROM cards WHERE id = ?', [id]));
+});
+
+app.patch("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
+  const card = await db.get("SELECT * FROM cards WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!card) return res.status(404).json({ error: "Cartão não encontrado." });
+  await db.run("UPDATE cards SET name = ?, digits = ?, limit_amount = ?, closing_day = ?, due_day = ? WHERE id = ?", [
+    req.body.name?.trim() || card.name,
+    /^\d{4}$/.test(String(req.body.digits || card.digits).replace(/\D/g, "").slice(-4)) ? String(req.body.digits).replace(/\D/g, "").slice(-4) : card.digits,
+    req.body.limitAmount === undefined ? card.limit_amount : Number(req.body.limitAmount) || null,
+    req.body.closingDay === undefined ? card.closing_day : Number(req.body.closingDay) || null,
+    req.body.dueDay === undefined ? card.due_day : Number(req.body.dueDay) || null,
+    card.id
+  ]);
+  res.json(await db.get('SELECT id, name, digits, limit_amount AS "limitAmount", closing_day AS "closingDay", due_day AS "dueDay" FROM cards WHERE id = ?', [card.id]));
+});
+
+app.delete("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
+  const usage = await db.get("SELECT COUNT(*) AS count FROM expenses WHERE card_id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (usage.count > 0) return res.status(409).json({ error: "Não é possível excluir um cartão com compras vinculadas." });
+  const result = await db.run("DELETE FROM cards WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!result.changes) return res.status(404).json({ error: "Cartão não encontrado." });
+  res.json({ ok: true });
+});
+
+app.post("/api/expenses", requireAuth, async (req, res) => {
+  const description = String(req.body.description || "").trim();
+  const amount = Number(req.body.amount);
+  const date = String(req.body.date || "");
+  const userId = req.user.role === "admin"
+    ? String(req.body.userId || req.user.id)
+    : req.user.id;
+  const cardId = String(req.body.cardId || "");
+  if (!description || !Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return res.status(400).json({ error: "Descrição, valor e data são obrigatórios." });
+  }
+  if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
+  if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
+  const id = crypto.randomUUID();
+  await db.run(`
+    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [id, req.user.family_id, description, amount, date, userId, cardId, req.body.categoryId || null, Number(req.body.installments) || 1, req.body.status || "planned", new Date().toISOString()]);
+  res.status(201).json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [id]));
+});
+
+app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
+  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
+  if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
+    return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
+  }
+  const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
+  const userId = req.user.role === "admin" && req.body.userId
+    ? String(req.body.userId)
+    : expense.user_id;
+  const cardId = req.body.cardId ? String(req.body.cardId) : expense.card_id;
+  if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
+    return res.status(400).json({ error: "Responsável inválido." });
+  }
+  if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) {
+    return res.status(400).json({ error: "Cartão inválido." });
+  }
+  await db.run(`
+    UPDATE expenses
+    SET description = ?, amount = ?, purchase_date = ?, user_id = ?, card_id = ?,
+        category_id = ?, installments = ?, status = ?
+    WHERE id = ?
+  `, [
+    req.body.description?.trim() || expense.description,
+    req.body.amount === undefined ? expense.amount : Number(req.body.amount),
+    req.body.date || expense.purchase_date,
+    userId,
+    cardId,
+    req.body.categoryId === undefined ? expense.category_id : req.body.categoryId || null,
+    req.body.installments === undefined ? expense.installments : Number(req.body.installments) || 1,
+    status,
+    expense.id
+  ]);
+  res.json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [expense.id]));
+});
+
+app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
+  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
+  if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
+    return res.status(403).json({ error: "Você só pode excluir suas próprias compras." });
+  }
+  const result = await db.run("DELETE FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!result.changes) return res.status(404).json({ error: "Compra não encontrada." });
+  res.json({ ok: true });
+});
+
+app.post("/api/categories", requireAuth, requireAdmin, async (req, res) => {
+  const name = String(req.body.name || "").trim();
+  if (!name) return res.status(400).json({ error: "Nome da categoria é obrigatório." });
+  const id = crypto.randomUUID();
+  try {
+    await db.run("INSERT INTO categories (id, family_id, name, color, created_at) VALUES (?, ?, ?, ?, ?)", [id, req.user.family_id, name, req.body.color || "#7059d8", new Date().toISOString()]);
+  } catch (error) {
+    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") return res.status(409).json({ error: "Esta categoria já existe." });
+    throw error;
+  }
+  res.status(201).json(await db.get("SELECT id, name, color FROM categories WHERE id = ?", [id]));
+});
+
+app.patch("/api/categories/:id", requireAuth, requireAdmin, async (req, res) => {
+  const category = await db.get("SELECT * FROM categories WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!category) return res.status(404).json({ error: "Categoria não encontrada." });
+  await db.run("UPDATE categories SET name = ?, color = ? WHERE id = ?", [
+    req.body.name?.trim() || category.name,
+    req.body.color || category.color,
+    category.id
+  ]);
+  res.json(await db.get("SELECT id, name, color FROM categories WHERE id = ?", [category.id]));
+});
+
+app.delete("/api/categories/:id", requireAuth, requireAdmin, async (req, res) => {
+  const expenseUsage = await db.get("SELECT COUNT(*) AS count FROM expenses WHERE category_id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  const budgetUsage = await db.get("SELECT COUNT(*) AS count FROM budgets WHERE category_id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (expenseUsage.count > 0 || budgetUsage.count > 0) {
+    return res.status(409).json({ error: "Não é possível excluir uma categoria em uso." });
+  }
+  const result = await db.run("DELETE FROM categories WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!result.changes) return res.status(404).json({ error: "Categoria não encontrada." });
+  res.json({ ok: true });
+});
+
+app.post("/api/budgets", requireAuth, requireAdmin, async (req, res) => {
+  const month = String(req.body.month || "");
+  const amount = Number(req.body.amount);
+  if (!/^\d{4}-\d{2}$/.test(month) || !Number.isFinite(amount) || amount < 0) return res.status(400).json({ error: "Mês e limite são inválidos." });
+  const id = crypto.randomUUID();
+  await db.run(`
+    INSERT INTO budgets (id, family_id, category_id, user_id, month, amount, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `, [id, req.user.family_id, req.body.categoryId || null, req.body.userId || null, month, amount, new Date().toISOString()]);
+  res.status(201).json(await db.get('SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount FROM budgets WHERE id = ?', [id]));
+});
+
+app.patch("/api/budgets/:id", requireAuth, requireAdmin, async (req, res) => {
+  const budget = await db.get("SELECT * FROM budgets WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!budget) return res.status(404).json({ error: "Orçamento não encontrado." });
+  await db.run("UPDATE budgets SET month = ?, amount = ?, category_id = ?, user_id = ? WHERE id = ?", [
+    req.body.month || budget.month,
+    req.body.amount === undefined ? budget.amount : Number(req.body.amount),
+    req.body.categoryId === undefined ? budget.category_id : req.body.categoryId || null,
+    req.body.userId === undefined ? budget.user_id : req.body.userId || null,
+    budget.id
+  ]);
+  res.json(await db.get('SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount FROM budgets WHERE id = ?', [budget.id]));
+});
+
+app.delete("/api/budgets/:id", requireAuth, requireAdmin, async (req, res) => {
+  const result = await db.run("DELETE FROM budgets WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  if (!result.changes) return res.status(404).json({ error: "Orçamento não encontrado." });
+  res.json({ ok: true });
+});
+
+app.use((error, req, res, next) => {
+  console.error(error);
+  res.status(500).json({ error: "Erro interno do servidor." });
+});
+
+export { app };
+
+if (process.argv[1] === new URL(import.meta.url).pathname) {
+  if (process.env.NODE_ENV === "production") {
+    const familyCount = await db.get("SELECT COUNT(*) AS count FROM families");
+    if (Number(familyCount?.count || 0) === 0) {
+      throw new Error("Produção sem dados: configure BOOTSTRAP_ADMIN_EMAIL e BOOTSTRAP_ADMIN_PASSWORD.");
+    }
+  }
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, () => console.log(`Família Cartões rodando em http://localhost:${port}`));
+}

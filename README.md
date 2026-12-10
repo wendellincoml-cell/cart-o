@@ -1,0 +1,104 @@
+# Família Cartões
+
+Aplicação web para controle compartilhado de cartões de crédito e compras familiares.
+
+## Recursos atuais
+
+- Login por sessão HTTP-only com senha criptografada
+- Recuperação de senha com token temporário
+- Usuários, cartões, categorias, compras e orçamentos persistidos em SQLite
+- Parcelamento mensal
+- Total previsto por todos os cartões ou por cartão individual no painel de visão geral
+- Administração de membros
+- CRUD de compras, cartões, usuários, categorias e orçamentos
+- Cadastro público de novas famílias e criação de conta pelo login
+- Convites por link ou código vinculados à família do administrador
+- Categorias e limites orçamentários por família, categoria ou membro
+- Importação assistida de CSV e leitura básica de PDF
+- Responsividade para celular e desktop
+
+## Executar localmente
+
+```bash
+npm install
+npm start
+```
+
+A aplicação estará disponível em `http://localhost:3000`.
+
+Em ambiente de desenvolvimento, os dados demonstrativos podem ser ativados com:
+
+```bash
+SEED_DEMO_DATA=true npm start
+```
+
+Usuários demonstrativos: `voce@familia.com`, `ana@familia.com` e `carlos@familia.com`.
+Senha inicial local: `demo123`.
+
+Em produção, copie `.env.example` para `.env`, configure o domínio, HTTPS, SMTP e o administrador inicial. Não mantenha `SEED_DEMO_DATA=true`.
+
+## PostgreSQL e implantação
+
+Com `DATABASE_URL` configurada, a aplicação usa PostgreSQL automaticamente. Sem essa variável, usa SQLite local.
+
+Para migrar os dados locais existentes:
+
+```bash
+DATABASE_URL="postgresql://usuario:senha@host:5432/banco" npm run migrate:postgres
+```
+
+- Railway: crie um PostgreSQL no projeto e vincule `DATABASE_URL` ao serviço web.
+- Render: use o arquivo `render.yaml` ou crie o PostgreSQL e adicione a conexão ao web service.
+- Configure `NODE_ENV=production`, `APP_URL`, `SMTP_*`, `BOOTSTRAP_ADMIN_*` e `SEED_DEMO_DATA=false`.
+
+### Implantação pelo Render
+
+1. Confirme que o repositório está atualizado no GitHub.
+2. No Render, abra **Blueprints** e selecione **New Blueprint**.
+3. Conecte `wendellincoml-cell/cart-o` e escolha o arquivo `render.yaml`.
+4. Informe os valores secretos solicitados:
+   - `APP_URL`: use temporariamente a URL HTTPS fornecida pelo Render.
+   - `BOOTSTRAP_ADMIN_EMAIL`.
+   - `BOOTSTRAP_ADMIN_PASSWORD`: senha longa e exclusiva.
+   - `BOOTSTRAP_FAMILY_NAME`.
+5. Implante o web service e aguarde o health check em `/api/health`.
+6. Entre com o e-mail e senha configurados.
+7. Depois configure o domínio personalizado no Render e atualize `APP_URL` para o domínio HTTPS final.
+
+## Domínio, HTTPS e backups
+
+- Railway e Render fornecem HTTPS para o domínio gerado. Configure o domínio personalizado no painel e aponte o DNS com os registros fornecidos pela plataforma.
+- Defina `APP_URL=https://seu-dominio.com` antes da primeira implantação.
+- Não use HTTP ou um domínio temporário no valor de `APP_URL` em produção.
+- Ative backups automáticos do PostgreSQL no painel do Railway ou Render.
+- Adicionalmente, execute backups locais verificados:
+
+```bash
+npm run backup:postgres
+npm run restore:postgres -- backups/arquivo.json
+```
+
+Arquivos de backup são ignorados pelo Git. Guarde cópias criptografadas fora da plataforma e teste restauração periodicamente.
+
+Para desenvolvimento com reinicialização automática:
+
+```bash
+npm run dev
+```
+
+## Testes
+
+```bash
+npm test
+```
+
+## Segurança e próximos passos
+
+### Permissões
+
+- Administradores podem visualizar e alterar registros de todos os membros.
+- Administradores podem gerenciar membros, cartões, categorias e orçamentos.
+- Membros podem visualizar e alterar apenas suas próprias compras.
+- Ao registrar uma compra, o membro é vinculado automaticamente à própria conta, mesmo que envie outro responsável na requisição.
+
+Os dados agora são persistidos no servidor. Antes de publicar em produção, configure HTTPS, backups do banco, variáveis de ambiente seguras e um provedor de e-mail para recuperação de senha e convites. PDF e Open Finance ainda precisam de integração própria no servidor.
