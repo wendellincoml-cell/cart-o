@@ -405,9 +405,21 @@ $("#logout").addEventListener("click", async () => {
 document.querySelectorAll(".nav-item").forEach(button => button.addEventListener("click", () => {
   document.querySelectorAll(".nav-item").forEach(item => item.classList.toggle("active", item === button));
   document.querySelectorAll(".page").forEach(page => page.classList.toggle("active", page.id === button.dataset.page));
+  $("#app-shell").classList.toggle("dashboard-active", button.dataset.page === "dashboard");
+  $("#dashboard-filters").classList.remove("open");
+  $("#toggle-dashboard-filters").setAttribute("aria-expanded", "false");
+  $("#toggle-dashboard-filters").setAttribute("aria-label", "Abrir filtros de fatura e cartão");
   const titles = { dashboard: "Visão geral", expenses: "Compras", cards: "Cartões", users: "Usuários", invoice: "Importar fatura" };
   $("#page-title").textContent = titles[button.dataset.page];
 }));
+
+$("#toggle-dashboard-filters").addEventListener("click", event => {
+  const button = event.currentTarget;
+  const expanded = button.getAttribute("aria-expanded") === "true";
+  button.setAttribute("aria-expanded", String(!expanded));
+  $("#dashboard-filters").classList.toggle("open", !expanded);
+  button.setAttribute("aria-label", expanded ? "Abrir filtros de fatura e cartão" : "Fechar filtros de fatura e cartão");
+});
 
 $("#bill-month").value = billMonth;
 renderColorPicker("#user-form [name=color]", "#user-color-picker");
