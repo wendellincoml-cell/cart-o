@@ -93,21 +93,57 @@ const publicUser = user => ({
 });
 
 const familyStatement = async (familyId, requester) => {
-  const users = requester.role === "admin"
+  const familyUsers = requester.role === "admin"
     ? await db.all("SELECT id, name, email, role, color, avatar FROM users WHERE family_id = ?", [familyId])
     : [publicUser(requester)];
-  const cards = await db.all("SELECT id, name, digits, limit_amount AS \"limitAmount\", closing_day AS \"closingDay\", due_day AS \"dueDay\" FROM cards WHERE family_id = ?", [familyId]);
+  const cardAccess = requester.role === "admin"
+    ? await db.all(`
+        SELECT access.user_id AS "userId", access.card_id AS "cardId"
+        FROM user_card_access access
+        JOIN users ON users.id = access.user_id
+        WHERE users.family_id = ?
+      `, [familyId])
+    : [];
+  const accessByUser = new Map();
+  for (const access of cardAccess) {
+    const cardIds = accessByUser.get(access.userId) || [];
+    cardIds.push(access.cardId);
+    accessByUser.set(access.userId, cardIds);
+  }
+  const users = requester.role === "admin"
+    ? familyUsers.map(user => ({ ...user, cardIds: accessByUser.get(user.id) || [] }))
+    : familyUsers;
+  const cards = requester.role === "admin"
+    ? await db.all("SELECT id, name, digits, limit_amount AS \"limitAmount\", closing_day AS \"closingDay\", due_day AS \"dueDay\" FROM cards WHERE family_id = ?", [familyId])
+    : await db.all(`
+        SELECT cards.id, cards.name, cards.digits,
+               cards.limit_amount AS "limitAmount",
+               cards.closing_day AS "closingDay",
+               cards.due_day AS "dueDay"
+        FROM cards
+        JOIN user_card_access access ON access.card_id = cards.id
+        WHERE cards.family_id = ? AND access.user_id = ?
+      `, [familyId, requester.id]);
   const categories = await db.all("SELECT id, name, color FROM categories WHERE family_id = ?", [familyId]);
   const expenseRows = requester.role === "admin"
     ? await db.all(`
-        SELECT id, description, amount, purchase_date AS date, user_id AS "userId",
-               card_id AS "cardId", category_id AS "categoryId", installments, status
-        FROM expenses WHERE family_id = ?
+        SELECT expenses.id, expenses.description, expenses.amount,
+               expenses.purchase_date AS date, expenses.user_id AS "userId",
+               users.name AS "userName", expenses.card_id AS "cardId",
+               expenses.category_id AS "categoryId", expenses.installments, expenses.status
+        FROM expenses
+        LEFT JOIN users ON users.id = expenses.user_id
+        WHERE expenses.family_id = ?
       `, [familyId])
     : await db.all(`
-        SELECT id, description, amount, purchase_date AS date, user_id AS "userId",
-               card_id AS "cardId", category_id AS "categoryId", installments, status
-        FROM expenses WHERE family_id = ? AND user_id = ?
+        SELECT expenses.id, expenses.description, expenses.amount,
+               expenses.purchase_date AS date, expenses.user_id AS "userId",
+               users.name AS "userName", expenses.card_id AS "cardId",
+               expenses.category_id AS "categoryId", expenses.installments, expenses.status
+        FROM expenses
+        LEFT JOIN users ON users.id = expenses.user_id
+        WHERE expenses.family_id = ?
+          AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
       `, [familyId, requester.id]);
   const budgets = requester.role === "admin"
     ? await db.all(`
@@ -116,6 +152,26 @@ const familyStatement = async (familyId, requester) => {
       `, [familyId])
     : [];
   return { users, cards, categories, expenses: expenseRows, budgets };
+};
+
+const hasCardAccess = async (user, cardId) => user.role === "admin" ||
+  Boolean(await db.get("SELECT card_id FROM user_card_access WHERE user_id = ? AND card_id = ?", [user.id, cardId]));
+
+const validateCardIds = async (familyId, cardIds) => {
+  if (!Array.isArray(cardIds)) return null;
+  const uniqueIds = [...new Set(cardIds.map(cardId => String(cardId).trim()))];
+  if (uniqueIds.some(cardId => !cardId)) return null;
+  for (const cardId of uniqueIds) {
+    if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, familyId])) return null;
+  }
+  return uniqueIds;
+};
+
+const saveCardAccess = async (transaction, userId, cardIds) => {
+  await transaction.run("DELETE FROM user_card_access WHERE user_id = ?", [userId]);
+  for (const cardId of cardIds) {
+    await transaction.run("INSERT INTO user_card_access (user_id, card_id) VALUES (?, ?)", [userId, cardId]);
+  }
 };
 
 const canLinkInvitation = async user => {
@@ -378,6 +434,7 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
     await tx.run("UPDATE cards SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
     await tx.run("UPDATE expenses SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
     await tx.run("UPDATE budgets SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
+    await tx.run("DELETE FROM user_card_access WHERE user_id = ?", [user.id]);
     await tx.run("UPDATE users SET family_id = ?, role = ? WHERE id = ?", [
       invitation.family_id,
       invitation.role === "admin" ? "admin" : "member",
@@ -404,11 +461,16 @@ app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {
   const password = String(req.body.password || "demo123");
   if (!name || !email) return res.status(400).json({ error: "Nome e e-mail são obrigatórios." });
   if (await db.get("SELECT id FROM users WHERE email = ?", [email])) return res.status(409).json({ error: "Este e-mail já está cadastrado." });
+  const cardIds = role === "admin" ? [] : await validateCardIds(req.user.family_id, req.body.cardIds ?? []);
+  if (!cardIds) return res.status(400).json({ error: "Um ou mais cartões selecionados são inválidos." });
   const id = crypto.randomUUID();
-  await db.run(`
-    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [id, req.user.family_id, name, email, bcrypt.hashSync(password, 12), role, req.body.color || "#7059d8", req.body.avatar || "person", new Date().toISOString()]);
+  await db.transaction(async tx => {
+    await tx.run(`
+      INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [id, req.user.family_id, name, email, bcrypt.hashSync(password, 12), role, req.body.color || "#7059d8", req.body.avatar || "person", new Date().toISOString()]);
+    await saveCardAccess(tx, id, cardIds);
+  });
   res.status(201).json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [id])));
 });
 
@@ -437,13 +499,26 @@ app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
 app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
   const user = await db.get("SELECT * FROM users WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!user) return res.status(404).json({ error: "Membro não encontrado." });
-  await db.run("UPDATE users SET name = ?, color = ?, avatar = ?, role = ? WHERE id = ?", [
-    req.body.name?.trim() || user.name,
-    req.body.color || user.color,
-    req.body.avatar || user.avatar || "person",
-    req.body.role === "admin" ? "admin" : "member",
-    user.id
-  ]);
+  const role = req.body.role === "admin" ? "admin" : "member";
+  if (req.body.cardIds !== undefined && !Array.isArray(req.body.cardIds)) {
+    return res.status(400).json({ error: "A lista de cartões é inválida." });
+  }
+  const cardIds = role === "admin" || req.body.cardIds === undefined
+    ? []
+    : await validateCardIds(req.user.family_id, req.body.cardIds);
+  if (!cardIds) return res.status(400).json({ error: "Um ou mais cartões selecionados são inválidos." });
+  await db.transaction(async tx => {
+    await tx.run("UPDATE users SET name = ?, color = ?, avatar = ?, role = ? WHERE id = ?", [
+      req.body.name?.trim() || user.name,
+      req.body.color || user.color,
+      req.body.avatar || user.avatar || "person",
+      role,
+      user.id
+    ]);
+    if (role === "admin" || req.body.cardIds !== undefined) {
+      await saveCardAccess(tx, user.id, role === "admin" ? [] : cardIds);
+    }
+  });
   res.json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [user.id])));
 });
 
@@ -501,6 +576,7 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   }
   if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
+  if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
   const id = crypto.randomUUID();
   await db.run(`
     INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
@@ -509,23 +585,72 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   res.status(201).json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [id]));
 });
 
+app.post("/api/expenses/import", requireAuth, async (req, res) => {
+  const cardId = String(req.body.cardId || "");
+  const rows = req.body.expenses;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ error: "Selecione ao menos uma compra para importar." });
+  }
+  if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    return res.status(400).json({ error: "Uma ou mais compras importadas são inválidas." });
+  }
+  if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) {
+    return res.status(400).json({ error: "Cartão inválido." });
+  }
+  if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
+
+  const purchases = rows.map(row => ({
+    description: String(row.description || "").trim(),
+    amount: Number(row.amount),
+    date: String(row.date || ""),
+    installments: Number(row.installments)
+  }));
+  if (purchases.some(purchase =>
+    !purchase.description ||
+    !Number.isFinite(purchase.amount) ||
+    purchase.amount <= 0 ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(purchase.date) ||
+    !Number.isInteger(purchase.installments) ||
+    purchase.installments < 1
+  )) {
+    return res.status(400).json({ error: "Uma ou mais compras importadas são inválidas." });
+  }
+
+  const imported = purchases.map(purchase => ({
+    id: crypto.randomUUID(),
+    ...purchase
+  }));
+  const createdAt = new Date().toISOString();
+  await db.transaction(async tx => {
+    for (const purchase of imported) {
+      await tx.run(`
+        INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
+        VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, 'planned', ?)
+      `, [purchase.id, req.user.family_id, purchase.description, purchase.amount, purchase.date, cardId, purchase.installments, createdAt]);
+    }
+  });
+  res.status(201).json({ imported: imported.length });
+});
+
 app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
-  if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
+  if (!await hasCardAccess(req.user, expense.card_id)) return res.status(404).json({ error: "Compra não encontrada." });
+  if (req.user.role !== "admin" && expense.user_id !== null && expense.user_id !== req.user.id) {
     return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
   }
   const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
-  const userId = req.user.role === "admin" && req.body.userId
-    ? String(req.body.userId)
-    : expense.user_id;
+  const userId = req.user.role === "admin"
+    ? req.body.userId === undefined ? expense.user_id : req.body.userId ? String(req.body.userId) : null
+    : expense.user_id || req.user.id;
   const cardId = req.body.cardId ? String(req.body.cardId) : expense.card_id;
-  if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
+  if (userId !== null && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
     return res.status(400).json({ error: "Responsável inválido." });
   }
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) {
     return res.status(400).json({ error: "Cartão inválido." });
   }
+  if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
   await db.run(`
     UPDATE expenses
     SET description = ?, amount = ?, purchase_date = ?, user_id = ?, card_id = ?,
@@ -548,6 +673,7 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
 app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
+  if (!await hasCardAccess(req.user, expense.card_id)) return res.status(404).json({ error: "Compra não encontrada." });
   if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
     return res.status(403).json({ error: "Você só pode excluir suas próprias compras." });
   }

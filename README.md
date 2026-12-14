@@ -16,6 +16,7 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Vinculação posterior de uma conta criada sem convite pelo código do administrador, com aplicação do perfil escolhido e transferência dos dados da família individual
 - Categorias e limites orçamentários por família, categoria ou membro
 - Importação assistida de CSV e leitura básica de PDF
+- Compras importadas ficam sem responsável até que os membros as selecionem; a importação permite escolher o cartão da fatura
 - Responsividade para celular e desktop
 - Instalação como PWA em dispositivos compatíveis
 
@@ -106,8 +107,11 @@ O PWA permite abrir a interface básica sem conexão, mas despesas e demais dado
 
 - Administradores podem visualizar e alterar registros de todos os membros.
 - Administradores podem gerenciar membros, cartões, categorias e orçamentos.
-- Membros podem visualizar e alterar apenas suas próprias compras.
+- Administradores definem quais cartões cada membro pode acessar; membros começam sem acesso e visualizam as faturas autorizadas.
+- O administrador pode liberar um ou vários cartões na criação ou edição do membro; novos convites também começam sem acesso até essa configuração.
+- Membros podem alterar suas próprias compras e selecionar compras importadas sem responsável nos cartões liberados; administradores visualizam e alteram todas.
 - Quem criou uma família individual por engano pode abrir **Perfil** e vincular a conta com um código de convite ainda válido. Os dados e compras existentes são transferidos para a família do convite; o administrador poderá visualizá-los. A vinculação só é permitida quando a conta ainda é a única usuária da família original.
 - Ao registrar uma compra, o membro é vinculado automaticamente à própria conta, mesmo que envie outro responsável na requisição.
+- Administradores podem revisar e reatribuir qualquer compra; as parcelas futuras acompanham o responsável selecionado.
 
 Os dados agora são persistidos no servidor. Antes de publicar em produção, configure HTTPS, backups do banco, variáveis de ambiente seguras e um provedor de e-mail para recuperação de senha e convites. PDF e Open Finance ainda precisam de integração própria no servidor.

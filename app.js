@@ -119,7 +119,7 @@ function renderColorPicker(selectSelector, containerId) {
 renderAvatarPicker();
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
-const getUser = id => users.find(user => user.id === id) || users[0] || { name: "Membro", color: "#7059d8" };
+const getUser = id => users.find(user => user.id === id);
 const getCard = id => cards.find(card => card.id === id) || { name: "Cartão", digits: "0000" };
 const api = async (path, options = {}) => {
   const response = await fetch(path, {
@@ -168,12 +168,15 @@ function applySession(data) {
 }
 
 function renderOptions() {
-  $("#expense-user").innerHTML = users.map(user =>
+  $("#expense-user").innerHTML = `${activeUser?.role === "admin" ? '<option value="">Sem responsável</option>' : ""}` + users.map(user =>
     `<option value="${escapeHTML(user.id)}" ${user.id === activeUser?.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`
   ).join("");
   $("#expense-card").innerHTML = cards.map(card =>
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
   ).join("");
+  $("#import-card").innerHTML = cards.length
+    ? cards.map(card => `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`).join("")
+    : '<option value="">Cadastre um cartão antes de importar</option>';
   $("#expense-category").innerHTML = `<option value="">Sem categoria</option>` + categories.map(category =>
     `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
   ).join("");
@@ -202,12 +205,15 @@ function renderExpenseList(elementId, rows) {
     const installmentText = installment.count > 1
       ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
       : `${status} · À vista`;
+    const isAdmin = activeUser?.role === "admin";
+    const isUnassigned = expense.userId === null;
+    const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
     return `<div class="expense-item">
       <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
-        <small>${escapeHTML(user.name)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small></div>
+        <small>${escapeHTML(user?.name || expense.userName || "Sem responsável")} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small></div>
       <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
-        <div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">Editar</button><button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button></div>
+        ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Selecionar compra" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
       </div>
     </div>`;
   }).join("");
@@ -229,12 +235,22 @@ function renderDashboard() {
   $("#purchase-count").textContent = rows.length;
   $("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
   $("#card-count").textContent = cards.length;
-  const totals = users.map(user => ({
-    user,
-    total: rows.filter(row => row.expense.userId === user.id).reduce((sum, row) => sum + row.installment.amount, 0)
-  }));
-  const max = Math.max(...totals.map(row => row.total), 1);
-  $("#user-chart").innerHTML = totals.length ? totals.map(row => `
+  const totalsByOwner = new Map(users.map(user => [user.id, { user, total: 0 }]));
+  for (const row of rows) {
+    const ownerId = row.expense.userId || "";
+    if (!totalsByOwner.has(ownerId)) {
+      totalsByOwner.set(ownerId, {
+        user: ownerId
+          ? { id: ownerId, name: row.expense.userName || "Membro", color: "#7059d8" }
+          : { id: "", name: "Sem responsável", color: "#a8a6a0" },
+        total: 0
+      });
+    }
+    totalsByOwner.get(ownerId).total += row.installment.amount;
+  }
+  const chartTotals = [...totalsByOwner.values()];
+  const max = Math.max(...chartTotals.map(row => row.total), 1);
+  $("#user-chart").innerHTML = chartTotals.length ? chartTotals.map(row => `
     <div class="bar-row"><span>${escapeHTML(row.user.name)}</span>
       <div class="bar"><div style="width:${row.total / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div>
       <span class="bar-value">${money(row.total)}</span>
@@ -292,8 +308,10 @@ function renderBudgets() {
 function renderUsers() {
   $("#user-grid").innerHTML = users.map(user => {
     const total = getMonthExpenses(billMonth).filter(row => row.expense.userId === user.id).reduce((sum, row) => sum + row.installment.amount, 0);
+    const cardNames = (user.cardIds || []).map(id => cards.find(card => card.id === id)?.name).filter(Boolean);
+    const cardAccess = user.role === "admin" ? "Todos os cartões" : cardNames.join(", ") || "Nenhum cartão autorizado";
     return `<article class="user-card"><div class="avatar" style="background:${escapeHTML(user.color)}">${escapeHTML(avatarGlyph(user.avatar))}</div>
-      <div><strong>${escapeHTML(user.name)}</strong><small>${escapeHTML(user.email)} · ${escapeHTML(user.role)} · ${money(total)} nesta fatura</small>
+      <div><strong>${escapeHTML(user.name)}</strong><small>${escapeHTML(user.email)} · ${escapeHTML(user.role)} · ${money(total)} nesta fatura<br>Acesso às faturas: ${escapeHTML(cardAccess)}</small>
         ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-user-edit="${escapeHTML(user.id)}">Editar</button>${user.id !== activeUser.id ? `<button type="button" class="text-action danger" data-user-delete="${escapeHTML(user.id)}">Excluir</button>` : ""}</div>` : ""}
       </div></article>`;
   }).join("");
@@ -491,6 +509,12 @@ $("#link-profile").addEventListener("click", async () => {
   }
 });
 function openExpenseCreate() {
+  if (!cards.length) {
+    alert(activeUser?.role === "admin"
+      ? "Cadastre um cartão antes de criar compras."
+      : "Você ainda não tem acesso a nenhum cartão. Peça ao administrador para liberar um cartão.");
+    return;
+  }
   $("#expense-form").reset();
   $("#expense-form [name=id]").value = "";
   $("#expense-modal-title").textContent = "Nova compra";
@@ -605,11 +629,23 @@ async function deleteBudget(id) {
   } catch (error) { alert(error.message); }
 }
 $("#open-budget").addEventListener("click", openBudgetCreate);
+function renderUserCardAccess(selectedCardIds = []) {
+  const selected = new Set(selectedCardIds);
+  $("#user-card-options").innerHTML = cards.length
+    ? cards.map(card => `
+      <label class="user-card-access-option">
+        <input type="checkbox" name="cardAccess" value="${escapeHTML(card.id)}" ${selected.has(card.id) ? "checked" : ""} />
+        <span>${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</span>
+      </label>`).join("")
+    : '<small>Nenhum cartão cadastrado.</small>';
+  $("#user-card-access").hidden = $("#user-form [name=role]").value === "admin";
+}
 function openUserCreate() {
   $("#user-form").reset();
   $("#user-form [name=id]").value = "";
   $("#user-form [name=email]").disabled = false;
   setAvatarSelection("person");
+  renderUserCardAccess();
   $("#invite-section").hidden = false;
   $("#invite-result").value = "";
   $("#invite-code").textContent = "";
@@ -628,6 +664,7 @@ function openUserEdit(id) {
   $("#user-form [name=email]").disabled = true;
   $("#user-form [name=role]").value = user.role;
   $("#user-form [name=color]").value = user.color;
+  renderUserCardAccess(user.cardIds || []);
   setAvatarSelection(user.avatar);
   renderColorPicker("#user-form [name=color]", "#user-color-picker");
   $("#user-modal-title").textContent = "Editar membro";
@@ -642,6 +679,7 @@ async function deleteUser(id) {
   } catch (error) { alert(error.message); }
 }
 $("#open-user").addEventListener("click", openUserCreate);
+$("#user-form [name=role]").addEventListener("change", () => renderUserCardAccess());
 $("#generate-invite").addEventListener("click", async () => {
   try {
     const invitation = await api("/api/invitations", {
@@ -717,7 +755,10 @@ $("#user-form").addEventListener("submit", async event => {
         color: form.get("color"),
         avatar: form.get("avatar"),
         password: "demo123",
-        role: form.get("role")
+        role: form.get("role"),
+        cardIds: form.get("role") === "admin"
+          ? []
+          : [...document.querySelectorAll("#user-card-options [name=cardAccess]:checked")].map(input => input.value)
       })
     });
     formElement.reset();
@@ -829,21 +870,20 @@ function parsePdfLines(lines) {
 
 function renderImportedRows() {
   const container = $("#import-list");
-  $("#import-selected").disabled = !importedRows.some(row => row.checked);
+  $("#import-selected").disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
   if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>'; return; }
   container.innerHTML = importedRows.map((row, index) => `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"}</small></div>
-      <div class="expense-amount"><strong>${money(row.amount)}</strong><select data-owner="${index}" aria-label="Responsável">${users.map(user => `<option value="${escapeHTML(user.id)}" ${activeUser && user.id === activeUser.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`).join("")}</select></div>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
+      <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
     </div>`).join("");
   container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
     importedRows[Number(input.dataset.row)].checked = input.checked;
     renderImportedRows();
   }));
-  container.querySelectorAll("[data-owner]").forEach(input => input.addEventListener("change", () => {
-    importedRows[Number(input.dataset.owner)].userId = input.value;
-  }));
 }
+
+$("#import-card").addEventListener("change", renderImportedRows);
 
 $("#invoice-file").addEventListener("change", async event => {
   const file = event.target.files?.[0];
@@ -874,35 +914,45 @@ $("#invoice-file").addEventListener("change", async event => {
     importedRows = [];
     $("#file-name").textContent = file.name;
     $("#import-list").innerHTML = `<div class="empty">Não foi possível ler: ${escapeHTML(error.message)}</div>`;
+    $("#import-selected").disabled = true;
   }
 });
 
 $("#import-selected").addEventListener("click", async () => {
   const selected = importedRows.filter(row => row.checked);
   if (!selected.length) return;
-  if (!cards.length) { alert("Cadastre um cartão antes de importar compras."); return; }
+  const button = $("#import-selected");
+  if (!$("#import-card").value) { alert("Selecione o cartão desta fatura."); return; }
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  button.textContent = "Importando…";
+  $("#import-loading").hidden = false;
   try {
-    for (const row of selected) {
-      await api("/api/expenses", {
-        method: "POST",
-        body: JSON.stringify({
+    await api("/api/expenses/import", {
+      method: "POST",
+      body: JSON.stringify({
+        cardId: $("#import-card").value,
+        expenses: selected.map(row => ({
           description: row.description,
           amount: row.amount,
           date: row.date,
-          userId: row.userId || activeUser.id,
-          cardId: cards[0].id,
-          installments: row.installments || 1,
-          status: "planned"
-        })
-      });
-    }
+          installments: row.installments || 1
+        }))
+      })
+    });
     importedRows = [];
     $("#invoice-file").value = "";
     $("#file-name").textContent = "Compras importadas.";
     $("#import-list").innerHTML = '<div class="empty">Importação concluída.</div>';
-    $("#import-selected").disabled = true;
     await refreshSession();
-  } catch (error) { alert(error.message); }
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    $("#import-loading").hidden = true;
+    button.removeAttribute("aria-busy");
+    button.textContent = "Importar selecionadas";
+    button.disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
+  }
 });
 
 $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);

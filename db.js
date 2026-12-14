@@ -164,6 +164,14 @@ await db.exec(`
     FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS user_card_access (
+    user_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, card_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     family_id TEXT NOT NULL,
@@ -180,7 +188,7 @@ await db.exec(`
     description TEXT NOT NULL,
     amount DOUBLE PRECISION NOT NULL,
     purchase_date TEXT NOT NULL,
-    user_id TEXT NOT NULL,
+    user_id TEXT,
     card_id TEXT NOT NULL,
     category_id TEXT,
     installments INTEGER NOT NULL DEFAULT 1,
@@ -205,6 +213,48 @@ await db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
 `);
+
+if (usingPostgres) {
+  const expenseUserColumn = await db.get(`
+    SELECT is_nullable FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'expenses' AND column_name = 'user_id'
+  `);
+  if (expenseUserColumn?.is_nullable === "NO") {
+    await db.exec("ALTER TABLE expenses ALTER COLUMN user_id DROP NOT NULL");
+  }
+} else {
+  const expenseColumns = await db.all("PRAGMA table_info(expenses)");
+  if (expenseColumns.find(column => column.name === "user_id")?.notnull) {
+    await db.transaction(async tx => {
+      await tx.exec(`
+        CREATE TABLE expenses_new (
+          id TEXT PRIMARY KEY,
+          family_id TEXT NOT NULL,
+          description TEXT NOT NULL,
+          amount DOUBLE PRECISION NOT NULL,
+          purchase_date TEXT NOT NULL,
+          user_id TEXT,
+          card_id TEXT NOT NULL,
+          category_id TEXT,
+          installments INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'planned',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id),
+          FOREIGN KEY (card_id) REFERENCES cards(id),
+          FOREIGN KEY (category_id) REFERENCES categories(id)
+        )
+      `);
+      await tx.exec(`
+        INSERT INTO expenses_new (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
+        SELECT id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at
+        FROM expenses
+      `);
+      await tx.exec("DROP TABLE expenses");
+      await tx.exec("ALTER TABLE expenses_new RENAME TO expenses");
+    });
+  }
+}
 
 try {
   await db.exec("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT 'person'");

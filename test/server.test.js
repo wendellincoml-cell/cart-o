@@ -13,6 +13,7 @@ let server;
 let baseUrl;
 let cookie;
 let memberCookie;
+let importedExpenseId;
 
 before(async () => {
   await new Promise(resolve => {
@@ -46,6 +47,134 @@ test("demo login creates a secure session", async () => {
   assert.ok(body.cards.length >= 2);
 });
 
+test("members start without card access and administrators can grant access", async () => {
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "ana@familia.com", password: "demo123" })
+  });
+  assert.equal(login.status, 200);
+  memberCookie = login.headers.get("set-cookie").split(";")[0];
+
+  let session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  assert.deepEqual(session.cards, []);
+  assert.deepEqual(session.expenses, []);
+
+  const invalid = await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-from-another-family"] })
+  });
+  assert.equal(invalid.status, 400);
+
+  const grant = await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-nubank"] })
+  });
+  assert.equal(grant.status, 200);
+  session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  assert.deepEqual(session.cards.map(card => card.id), ["card-nubank"]);
+  assert.ok(session.expenses.every(expense => expense.cardId === "card-nubank"));
+  assert.ok(!session.expenses.some(expense => expense.id === "expense-3"));
+
+  const hiddenExpense = await fetch(`${baseUrl}/api/expenses/expense-3`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ amount: 1 })
+  });
+  assert.equal(hiddenExpense.status, 404);
+  const unauthorizedPurchase = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({
+      description: "Cartão sem permissão",
+      amount: 20,
+      date: "2026-12-10",
+      cardId: "card-mercado"
+    })
+  });
+  assert.equal(unauthorizedPurchase.status, 403);
+});
+
+test("administrator can create a member with access to multiple cards", async () => {
+  const email = `member-cards-${process.pid}@familia.com`;
+  const created = await fetch(`${baseUrl}/api/users`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      name: "Membro com cartões",
+      email,
+      password: "senha-segura",
+      role: "member",
+      cardIds: ["card-nubank", "card-mercado"]
+    })
+  });
+  assert.equal(created.status, 201);
+  const user = await created.json();
+
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password: "senha-segura" })
+  });
+  assert.equal(login.status, 200);
+  const memberCookieForNewUser = login.headers.get("set-cookie").split(";")[0];
+  const session = await fetch(`${baseUrl}/api/session`, {
+    headers: { Cookie: memberCookieForNewUser }
+  }).then(response => response.json());
+  assert.deepEqual(new Set(session.cards.map(card => card.id)), new Set(["card-nubank", "card-mercado"]));
+
+  const deleted = await fetch(`${baseUrl}/api/users/${user.id}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: cookie }
+  });
+  assert.equal(deleted.status, 200);
+});
+
+test("invoice imports are unassigned and saved as a single transaction", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
+  const malformed = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardId: session.cards[0].id, expenses: [null] })
+  });
+  assert.equal(malformed.status, 400);
+
+  const invalid = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      cardId: session.cards[0].id,
+      expenses: [
+        { description: "Importação não deve persistir", amount: 45, date: "2026-12-10", installments: 1 },
+        { description: "Compra inválida", amount: -1, date: "2026-12-10", installments: 1 }
+      ]
+    })
+  });
+  assert.equal(invalid.status, 400);
+  assert.equal(await db.get("SELECT id FROM expenses WHERE description = ?", ["Importação não deve persistir"]), undefined);
+
+  const response = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      cardId: session.cards[0].id,
+      expenses: [
+        { description: `Compra importada ${process.pid}`, amount: 300, date: "2026-12-10", installments: 3 },
+        { description: `Outra compra importada ${process.pid}`, amount: 80, date: "2026-12-11", installments: 1 }
+      ]
+    })
+  });
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), { imported: 2 });
+  const imported = await db.get("SELECT id, user_id, card_id, installments FROM expenses WHERE description = ?", [`Compra importada ${process.pid}`]);
+  importedExpenseId = imported.id;
+  assert.equal(imported.user_id, null);
+  assert.equal(imported.card_id, session.cards[0].id);
+  assert.equal(imported.installments, 3);
+});
+
 test("authenticated user can create an expense", async () => {
   const cards = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
   const response = await fetch(`${baseUrl}/api/expenses`, {
@@ -77,18 +206,35 @@ test("login rejects invalid credentials", async () => {
 });
 
 test("member session exposes only the member's expenses", async () => {
-  const login = await fetch(`${baseUrl}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "ana@familia.com", password: "demo123" })
-  });
-  assert.equal(login.status, 200);
-  memberCookie = login.headers.get("set-cookie").split(";")[0];
-
   const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   assert.equal(session.users.length, 1);
   assert.equal(session.users[0].email, "ana@familia.com");
-  assert.ok(session.expenses.every(expense => expense.userId === session.user.id));
+  assert.deepEqual(session.cards.map(card => card.id), ["card-nubank"]);
+  assert.ok(session.expenses.every(expense => expense.cardId === "card-nubank"));
+  assert.ok(session.expenses.some(expense => expense.id === "expense-1" && expense.userId === "user-voce"));
+  assert.ok(session.expenses.some(expense => expense.id === importedExpenseId && expense.userId === null));
+});
+
+test("member can claim an unassigned purchase and administrator can reassign it", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  const claim = await fetch(`${baseUrl}/api/expenses/${importedExpenseId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ userId: session.user.id })
+  });
+  assert.equal(claim.status, 200);
+  const claimed = await claim.json();
+  assert.equal(claimed.userId, session.user.id);
+  assert.equal(claimed.installments, 3);
+
+  const reassignment = await fetch(`${baseUrl}/api/expenses/${importedExpenseId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ userId: "user-carlos" })
+  });
+  assert.equal(reassignment.status, 200);
+  assert.equal((await reassignment.json()).userId, "user-carlos");
+  assert.equal((await db.get("SELECT user_id FROM expenses WHERE id = ?", [importedExpenseId])).user_id, "user-carlos");
 });
 
 test("member cannot create an expense for another member", async () => {
@@ -127,6 +273,29 @@ test("member cannot manage family cards", async () => {
     body: JSON.stringify({ name: "Cartão indevido", digits: "1234" })
   });
   assert.equal(response.status, 403);
+});
+
+test("administrator can grant multiple cards and revoke a member's access", async () => {
+  const grant = await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-nubank", "card-mercado"] })
+  });
+  assert.equal(grant.status, 200);
+  let session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  assert.deepEqual(new Set(session.cards.map(card => card.id)), new Set(["card-nubank", "card-mercado"]));
+  assert.ok(session.expenses.some(expense => expense.id === "expense-3"));
+
+  const revoke = await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-mercado"] })
+  });
+  assert.equal(revoke.status, 200);
+  session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  assert.deepEqual(session.cards.map(card => card.id), ["card-mercado"]);
+  assert.ok(session.expenses.every(expense => expense.cardId === "card-mercado"));
+  assert.ok(!session.expenses.some(expense => expense.cardId === "card-nubank"));
 });
 
 test("admin session exposes all family expenses", async () => {
@@ -209,6 +378,7 @@ test("administrator invitation links a member to the family", async () => {
   assert.equal(body.user.role, "member");
   assert.equal(body.user.avatar, "fox");
   assert.equal(body.users.length, 1);
+  assert.deepEqual(body.cards, []);
 });
 
 test("a standalone account can link by code and transfer its family data", async () => {
@@ -269,9 +439,12 @@ test("a standalone account can link by code and transfer its family data", async
   const body = await response.json();
   assert.equal(body.user.role, "member");
   assert.equal(body.canLinkInvitation, false);
-  assert.ok(body.expenses.some(expense => expense.description === "Compra antes do vínculo"));
-  assert.ok(body.cards.some(card => card.id === `card-link-${process.pid}`));
+  assert.deepEqual(body.expenses, []);
+  assert.deepEqual(body.cards, []);
   assert.ok(body.categories.some(category => category.name === "Alimentação"));
+  const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(result => result.json());
+  assert.ok(adminSession.expenses.some(expense => expense.description === "Compra antes do vínculo"));
+  assert.ok(adminSession.cards.some(card => card.id === `card-link-${process.pid}`));
 
   const migratedExpense = await db.get("SELECT family_id, category_id FROM expenses WHERE id = ?", [
     `expense-link-${process.pid}`
