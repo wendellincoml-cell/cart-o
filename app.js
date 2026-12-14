@@ -963,11 +963,16 @@ function renderImportedRows() {
   const container = $("#import-list");
   $("#import-selected").disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
   if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>'; return; }
-  container.innerHTML = importedRows.map((row, index) => `
+  const selectedCount = importedRows.filter(row => row.checked).length;
+  const selectedTotal = importedRows.reduce((sum, row) =>
+    sum + (row.checked ? Math.round(Number(row.amount) * 100) : 0), 0
+  ) / 100;
+  container.innerHTML = `${importedRows.map((row, index) => `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
       <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
       <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
-    </div>`).join("");
+    </div>`).join("")}
+    <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>`;
   container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
     importedRows[Number(input.dataset.row)].checked = input.checked;
     renderImportedRows();
