@@ -196,6 +196,7 @@ function renderExpenseList(elementId, rows) {
   const element = $(`#${elementId}`);
   if (!rows.length) {
     element.innerHTML = '<div class="empty">Nenhuma compra nesta fatura</div>';
+    if (elementId === "all-expenses") updateBulkDeleteControls();
     return;
   }
   element.innerHTML = rows.map(({ expense, installment }) => {
@@ -208,6 +209,12 @@ function renderExpenseList(elementId, rows) {
     const isAdmin = activeUser?.role === "admin";
     const isUnassigned = expense.userId === null;
     const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
+    const canDelete = isAdmin || expense.userId === activeUser?.id;
+    const selectionControl = elementId === "all-expenses"
+      ? canDelete
+        ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)} para exclusão" />`
+        : '<span class="expense-select-spacer"></span>'
+      : "";
     const ownerSelect = isAdmin
       ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
           <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
@@ -220,6 +227,7 @@ function renderExpenseList(elementId, rows) {
           </select>`
         : "";
     return `<div class="expense-item">
+      ${selectionControl}
       <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
         <small>${escapeHTML(user?.name || expense.userName || "Sem responsável")} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
@@ -234,6 +242,25 @@ function renderExpenseList(elementId, rows) {
   element.querySelectorAll("[data-expense-owner]").forEach(select =>
     select.addEventListener("change", () => updateExpenseOwner(select))
   );
+  if (elementId === "all-expenses") {
+    element.querySelectorAll("[data-expense-select]").forEach(checkbox =>
+      checkbox.addEventListener("change", updateBulkDeleteControls)
+    );
+    updateBulkDeleteControls();
+  }
+}
+
+function updateBulkDeleteControls() {
+  const checkboxes = [...$("#all-expenses").querySelectorAll("[data-expense-select]")];
+  const selectedCount = checkboxes.filter(checkbox => checkbox.checked).length;
+  const selectAll = $("#select-all-expenses");
+  selectAll.disabled = checkboxes.length === 0;
+  selectAll.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+  $("#delete-selected-expenses").disabled = selectedCount === 0;
+  $("#delete-selected-expenses").textContent = selectedCount
+    ? `Excluir selecionadas (${selectedCount})`
+    : "Excluir selecionadas";
 }
 
 function renderDashboard() {
@@ -286,6 +313,33 @@ function renderDashboard() {
   renderExpenseList("recent-list", rows.slice().reverse().slice(0, 5));
   renderExpenseList("all-expenses", rows.slice().reverse());
 }
+
+$("#select-all-expenses").addEventListener("change", event => {
+  $("#all-expenses").querySelectorAll("[data-expense-select]").forEach(checkbox => {
+    checkbox.checked = event.currentTarget.checked;
+  });
+  updateBulkDeleteControls();
+});
+$("#delete-selected-expenses").addEventListener("click", async () => {
+  const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
+    .map(checkbox => checkbox.dataset.expenseSelect);
+  if (!ids.length || !confirm(`Excluir ${ids.length} compra(s) selecionada(s)? Esta ação não pode ser desfeita.`)) return;
+  const button = $("#delete-selected-expenses");
+  button.disabled = true;
+  try {
+    await api("/api/expenses/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ ids })
+    });
+    const deletedIds = new Set(ids);
+    expenses = expenses.filter(expense => !deletedIds.has(expense.id));
+    renderDashboard();
+    renderUsers();
+  } catch (error) {
+    alert(error.message);
+    updateBulkDeleteControls();
+  }
+});
 
 function renderCards() {
   $("#card-grid").innerHTML = cards.length ? cards.map((card, index) => `

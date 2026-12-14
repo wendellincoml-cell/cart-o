@@ -670,6 +670,33 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   res.json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [expense.id]));
 });
 
+app.post("/api/expenses/bulk-delete", requireAuth, async (req, res) => {
+  if (!Array.isArray(req.body.ids) || req.body.ids.length === 0 || req.body.ids.some(id => typeof id !== "string" || !id.trim())) {
+    return res.status(400).json({ error: "Selecione ao menos uma compra válida para excluir." });
+  }
+  const ids = [...new Set(req.body.ids.map(id => id.trim()))];
+  const result = await db.transaction(async tx => {
+    for (const id of ids) {
+      const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
+      if (!expense) return { error: "Uma ou mais compras selecionadas não foram encontradas.", status: 404 };
+      if (req.user.role !== "admin") {
+        if (expense.user_id !== req.user.id) {
+          return { error: "Você só pode excluir suas próprias compras.", status: 403 };
+        }
+        if (!await tx.get("SELECT card_id FROM user_card_access WHERE user_id = ? AND card_id = ?", [req.user.id, expense.card_id])) {
+          return { error: "Uma ou mais compras selecionadas não foram encontradas.", status: 404 };
+        }
+      }
+    }
+    for (const id of ids) {
+      await tx.run("DELETE FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
+    }
+    return { deleted: ids.length };
+  });
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  res.json(result);
+});
+
 app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });

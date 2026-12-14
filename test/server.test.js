@@ -14,6 +14,7 @@ let baseUrl;
 let cookie;
 let memberCookie;
 let importedExpenseId;
+let memberOwnedExpenseId;
 
 before(async () => {
   await new Promise(resolve => {
@@ -255,6 +256,7 @@ test("member cannot create an expense for another member", async () => {
   assert.equal(response.status, 201);
   const expense = await response.json();
   assert.equal(expense.userId, session.user.id);
+  memberOwnedExpenseId = expense.id;
 });
 
 test("member cannot alter another member's expense", async () => {
@@ -264,6 +266,17 @@ test("member cannot alter another member's expense", async () => {
     body: JSON.stringify({ amount: 999 })
   });
   assert.equal(response.status, 403);
+});
+
+test("member bulk deletion is all-or-nothing and limited to their own purchases", async () => {
+  const response = await fetch(`${baseUrl}/api/expenses/bulk-delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ ids: [memberOwnedExpenseId, "expense-1"] })
+  });
+  assert.equal(response.status, 403);
+  assert.ok(await db.get("SELECT id FROM expenses WHERE id = ?", [memberOwnedExpenseId]));
+  assert.ok(await db.get("SELECT id FROM expenses WHERE id = ?", ["expense-1"]));
 });
 
 test("member cannot manage family cards", async () => {
@@ -302,6 +315,35 @@ test("admin session exposes all family expenses", async () => {
   const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
   assert.equal(session.users.length, 3);
   assert.ok(session.expenses.length >= 4);
+});
+
+test("administrator can bulk delete selected purchases", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
+  const created = await Promise.all(["Exclusão em lote 1", "Exclusão em lote 2"].map(description =>
+    fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        description,
+        amount: 25,
+        date: "2026-12-10",
+        userId: session.user.id,
+        cardId: session.cards[0].id,
+        installments: 1
+      })
+    })
+  ));
+  assert.ok(created.every(response => response.status === 201));
+  const ids = await Promise.all(created.map(response => response.json().then(expense => expense.id)));
+
+  const deleted = await fetch(`${baseUrl}/api/expenses/bulk-delete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ ids })
+  });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await deleted.json(), { deleted: 2 });
+  for (const id of ids) assert.equal(await db.get("SELECT id FROM expenses WHERE id = ?", [id]), undefined);
 });
 
 test("password reset flow rejects short passwords", async () => {

@@ -21,6 +21,13 @@
     .text-action { border:0; background:transparent; color:#5d49bd; font-size:11px; font-weight:700; cursor:pointer; padding:2px; }
     .text-action.danger { color:#bd3f45; }
     .expense-info .expense-owner-select { display:block; max-width:190px; margin:7px 0 0; padding:6px 8px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); font:inherit; font-size:11px; }
+    #all-expenses .expense-item { grid-template-columns:20px 38px minmax(0,1fr) auto; }
+    .expense-select { width:17px; height:17px; margin:0; accent-color:var(--purple); cursor:pointer; }
+    .expense-select-spacer { width:17px; }
+    .bulk-expense-actions { display:flex; align-items:center; gap:12px; }
+    .bulk-expense-actions label { display:flex; align-items:center; gap:7px; margin:0; font-size:12px; font-weight:650; cursor:pointer; }
+    .bulk-expense-actions input { width:17px; height:17px; margin:0; accent-color:var(--purple); }
+    .bulk-delete-button { padding:9px 12px; background:#fff2f1; color:#bd3f45; }
     .card-actions { display:flex; gap:8px; }
     .card-actions button { border:0; border-radius:6px; padding:5px 8px; background:rgba(255,255,255,.16); color:#fff; font-size:11px; cursor:pointer; }
     .management-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:16px; }
@@ -85,6 +92,7 @@
       .panel { padding:14px; }
       .bar-row { grid-template-columns:minmax(48px,.75fr) minmax(0,1fr) auto; gap:8px; }
       .expense-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; }
+      #all-expenses .expense-item { grid-template-columns:18px 32px minmax(0,1fr) auto; gap:6px; }
       .expense-info .expense-owner-select { max-width:100%; }
       .login-card { padding:24px; }
       .login-card input, form input, form select { font-size:16px; }
@@ -141,7 +149,7 @@
         </div>
       </section>
 
-      <section id="expenses" class="page"><div class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras e parcelas</h3></div></div><div id="all-expenses" class="expense-list"></div></div></section>
+      <section id="expenses" class="page"><div class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras e parcelas</h3></div><div class="bulk-expense-actions"><label><input id="select-all-expenses" type="checkbox" /> Selecionar todas</label><button id="delete-selected-expenses" class="secondary bulk-delete-button" disabled>Excluir selecionadas</button></div></div><div id="all-expenses" class="expense-list"></div></div></section>
       <section id="cards" class="page"><div class="section-head"><div><p class="eyebrow">MEIOS DE PAGAMENTO</p><h3>Cartões</h3></div><button class="secondary" id="open-card">＋ Adicionar cartão</button></div><div id="card-grid" class="card-grid"></div><div class="management-grid"><article class="panel"><div class="panel-head"><div><p class="eyebrow">ORGANIZAÇÃO</p><h3>Categorias</h3></div><button class="secondary" id="open-category">＋ Categoria</button></div><div id="category-grid"></div></article><article class="panel"><div class="panel-head"><div><p class="eyebrow">PLANEJAMENTO</p><h3>Orçamentos</h3></div><button class="secondary" id="open-budget">＋ Orçamento</button></div><div id="budget-grid"></div></article></div></section>
       <section id="users" class="page"><div class="section-head"><div><p class="eyebrow">ACESSO DA FAMÍLIA</p><h3>Membros e logins</h3></div><button class="secondary" id="open-user">＋ Adicionar membro</button></div><div id="user-grid" class="user-grid"></div></section>
       <section id="invoice" class="page">
