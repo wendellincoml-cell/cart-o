@@ -20,6 +20,7 @@
     .record-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:7px; }
     .text-action { border:0; background:transparent; color:#5d49bd; font-size:11px; font-weight:700; cursor:pointer; padding:2px; }
     .text-action.danger { color:#bd3f45; }
+    .expense-info .expense-owner-select { display:block; max-width:190px; margin:7px 0 0; padding:6px 8px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); font:inherit; font-size:11px; }
     .card-actions { display:flex; gap:8px; }
     .card-actions button { border:0; border-radius:6px; padding:5px 8px; background:rgba(255,255,255,.16); color:#fff; font-size:11px; cursor:pointer; }
     .management-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:16px; }
@@ -84,6 +85,7 @@
       .panel { padding:14px; }
       .bar-row { grid-template-columns:minmax(48px,.75fr) minmax(0,1fr) auto; gap:8px; }
       .expense-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; }
+      .expense-info .expense-owner-select { max-width:100%; }
       .login-card { padding:24px; }
       .login-card input, form input, form select { font-size:16px; }
     }

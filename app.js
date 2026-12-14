@@ -208,10 +208,22 @@ function renderExpenseList(elementId, rows) {
     const isAdmin = activeUser?.role === "admin";
     const isUnassigned = expense.userId === null;
     const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
+    const ownerSelect = isAdmin
+      ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
+          <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
+          ${users.map(member => `<option value="${escapeHTML(member.id)}" ${member.id === expense.userId ? "selected" : ""}>${escapeHTML(member.name)}</option>`).join("")}
+        </select>`
+      : isUnassigned
+        ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Selecionar responsável por ${escapeHTML(expense.description)}">
+            <option value="" selected>Sem responsável</option>
+            <option value="${escapeHTML(activeUser.id)}">Selecionar para mim</option>
+          </select>`
+        : "";
     return `<div class="expense-item">
       <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
-        <small>${escapeHTML(user?.name || expense.userName || "Sem responsável")} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small></div>
+        <small>${escapeHTML(user?.name || expense.userName || "Sem responsável")} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
+        ${ownerSelect}</div>
       <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
         ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Selecionar compra" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
       </div>
@@ -219,6 +231,9 @@ function renderExpenseList(elementId, rows) {
   }).join("");
   element.querySelectorAll("[data-expense-edit]").forEach(button => button.addEventListener("click", () => openExpenseEdit(button.dataset.expenseEdit)));
   element.querySelectorAll("[data-expense-delete]").forEach(button => button.addEventListener("click", () => deleteExpense(button.dataset.expenseDelete)));
+  element.querySelectorAll("[data-expense-owner]").forEach(select =>
+    select.addEventListener("change", () => updateExpenseOwner(select))
+  );
 }
 
 function renderDashboard() {
@@ -544,6 +559,28 @@ async function deleteExpense(id) {
     await api(`/api/expenses/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
     await refreshSession();
   } catch (error) { alert(error.message); }
+}
+async function updateExpenseOwner(select) {
+  const expense = expenses.find(item => item.id === select.dataset.expenseOwner);
+  if (!expense) return;
+  const previousUserId = expense.userId;
+  const userId = select.value || null;
+  if (userId === previousUserId) return;
+  select.disabled = true;
+  let saved = false;
+  try {
+    await api(`/api/expenses/${encodeURIComponent(expense.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ userId })
+    });
+    saved = true;
+    await refreshSession();
+  } catch (error) {
+    if (!saved && select.isConnected) select.value = previousUserId || "";
+    alert(saved ? `A compra foi salva, mas a lista não pôde ser atualizada: ${error.message}` : error.message);
+  } finally {
+    if (select.isConnected) select.disabled = false;
+  }
 }
 $("#open-expense").addEventListener("click", openExpenseCreate);
 function openCardCreate() {
