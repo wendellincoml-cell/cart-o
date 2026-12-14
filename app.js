@@ -209,10 +209,9 @@ function renderExpenseList(elementId, rows) {
     const isAdmin = activeUser?.role === "admin";
     const isUnassigned = expense.userId === null;
     const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
-    const canDelete = isAdmin || expense.userId === activeUser?.id;
     const selectionControl = elementId === "all-expenses"
-      ? canDelete
-        ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)} para exclusão" />`
+      ? isAdmin || isUnassigned
+        ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)}" />`
         : '<span class="expense-select-spacer"></span>'
       : "";
     const ownerSelect = isAdmin
@@ -257,10 +256,18 @@ function updateBulkDeleteControls() {
   selectAll.disabled = checkboxes.length === 0;
   selectAll.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
   selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
-  $("#delete-selected-expenses").disabled = selectedCount === 0;
-  $("#delete-selected-expenses").textContent = selectedCount
+  const isAdmin = activeUser?.role === "admin";
+  const deleteButton = $("#delete-selected-expenses");
+  deleteButton.hidden = !isAdmin;
+  deleteButton.disabled = selectedCount === 0;
+  deleteButton.textContent = selectedCount
     ? `Excluir selecionadas (${selectedCount})`
     : "Excluir selecionadas";
+  const claimButton = $("#claim-selected-expenses");
+  claimButton.disabled = selectedCount === 0;
+  claimButton.textContent = selectedCount
+    ? `Selecionar para mim (${selectedCount})`
+    : "Selecionar para mim";
 }
 
 function renderDashboard() {
@@ -319,6 +326,23 @@ $("#select-all-expenses").addEventListener("change", event => {
     checkbox.checked = event.currentTarget.checked;
   });
   updateBulkDeleteControls();
+});
+$("#claim-selected-expenses").addEventListener("click", async () => {
+  const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
+    .map(checkbox => checkbox.dataset.expenseSelect);
+  if (!ids.length) return;
+  const button = $("#claim-selected-expenses");
+  button.disabled = true;
+  try {
+    await api("/api/expenses/bulk-assign-to-me", {
+      method: "POST",
+      body: JSON.stringify({ ids })
+    });
+    await refreshSession();
+  } catch (error) {
+    alert(error.message);
+    updateBulkDeleteControls();
+  }
 });
 $("#delete-selected-expenses").addEventListener("click", async () => {
   const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]

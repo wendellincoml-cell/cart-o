@@ -268,6 +268,37 @@ test("member cannot alter another member's expense", async () => {
   assert.equal(response.status, 403);
 });
 
+test("member can assign unassigned purchases to themselves but not another member's purchases", async () => {
+  const description = `Compra sem responsável ${process.pid}`;
+  const imported = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      cardId: "card-nubank",
+      expenses: [{ description, amount: 45, date: "2026-12-10", installments: 1 }]
+    })
+  });
+  assert.equal(imported.status, 201);
+  const unassignedExpense = await db.get("SELECT id FROM expenses WHERE description = ?", [description]);
+
+  const claimed = await fetch(`${baseUrl}/api/expenses/bulk-assign-to-me`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ ids: [unassignedExpense.id] })
+  });
+  assert.equal(claimed.status, 200);
+  assert.deepEqual(await claimed.json(), { assigned: 1 });
+  assert.equal((await db.get("SELECT user_id FROM expenses WHERE id = ?", [unassignedExpense.id])).user_id, "user-ana");
+
+  const rejected = await fetch(`${baseUrl}/api/expenses/bulk-assign-to-me`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ ids: ["expense-1", "expense-3"] })
+  });
+  assert.equal(rejected.status, 403);
+  assert.equal((await db.get("SELECT user_id FROM expenses WHERE id = ?", ["expense-3"])).user_id, "user-carlos");
+});
+
 test("member bulk deletion is all-or-nothing and limited to their own purchases", async () => {
   const response = await fetch(`${baseUrl}/api/expenses/bulk-delete`, {
     method: "POST",
