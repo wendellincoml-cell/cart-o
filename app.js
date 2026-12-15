@@ -11,7 +11,11 @@ let activeUser = null;
 let canLinkInvitation = false;
 let billMonth = new Date().toISOString().slice(0, 7);
 let dashboardCardId = "all";
+let expenseOwnerFilterId = null;
+let expenseRecordsMode = false;
+let expenseSubpage = "selection";
 let importedRows = [];
+let importingExpenses = false;
 
 const colorOptions = [
   ["#7059d8", "Roxo"],
@@ -135,6 +139,39 @@ const api = async (path, options = {}) => {
   return body;
 };
 
+function onSubmit(formSelector, handler) {
+  const form = $(formSelector);
+  let isSubmitting = false;
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (isSubmitting) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    isSubmitting = true;
+    const buttons = [...form.querySelectorAll('button[type="submit"], input[type="submit"]')];
+    const buttonStates = buttons.map(button => ({
+      button,
+      disabled: button.disabled,
+      ariaBusy: button.getAttribute("aria-busy")
+    }));
+    buttons.forEach(button => {
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+    });
+    try {
+      await handler(event);
+    } finally {
+      isSubmitting = false;
+      buttonStates.forEach(({ button, disabled, ariaBusy }) => {
+        button.disabled = disabled;
+        if (ariaBusy === null) button.removeAttribute("aria-busy");
+        else button.setAttribute("aria-busy", ariaBusy);
+      });
+    }
+  });
+}
+
 const getMonthExpenses = month => expenses
   .map(expense => ({ expense, installment: installmentForMonth(expense, month) }))
   .filter(row => row.installment);
@@ -181,7 +218,7 @@ function renderOptions() {
   ).join("");
 }
 
-function renderExpenseList(elementId, rows, hasActiveFilters = false) {
+function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessage = "Nenhuma compra nesta fatura") {
   const element = $(`#${elementId}`);
   if (elementId === "all-expenses") {
     const total = rows.reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0) / 100;
@@ -189,7 +226,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false) {
     $("#expenses-visible-count").textContent = rows.length;
   }
   if (!rows.length) {
-    element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : "Nenhuma compra nesta fatura"}</div>`;
+    element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : emptyMessage}</div>`;
     if (elementId === "all-expenses") updateBulkDeleteControls();
     return;
   }
@@ -264,18 +301,40 @@ function updateBulkDeleteControls() {
     : "Selecionar para mim";
 }
 
+function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) {
+  const showOwnPurchases = activeUser?.role !== "admin" && ownerId === activeUser?.id;
+  expenseOwnerFilterId = showOwnPurchases ? null : ownerId;
+  expenseRecordsMode = showOwnPurchases ? false : showAllRecords;
+  if (cardId !== undefined) {
+    dashboardCardId = cardId;
+    $("#dashboard-card").value = cardId;
+  }
+  document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
+  renderDashboard();
+  document.querySelector(`[data-expense-subpage="${showOwnPurchases ? "mine" : "selection"}"]`).click();
+  document.querySelector('[data-page="expenses"]').click();
+}
+
 function renderDashboard() {
   const monthRows = getMonthExpenses(billMonth);
   const rows = dashboardCardId === "all"
     ? monthRows
     : monthRows.filter(row => row.expense.cardId === dashboardCardId);
-  const visibleExpenseRows = filterExpenseRows(rows, {
+  const filters = {
     name: $("#expense-filter-name").value,
     minimumAmount: $("#expense-filter-minimum").value,
     maximumAmount: $("#expense-filter-maximum").value,
     fromDate: $("#expense-filter-from").value,
     toDate: $("#expense-filter-to").value
-  });
+  };
+  const selectionRows = activeUser?.role === "admin" || expenseRecordsMode
+    ? rows
+    : rows.filter(row => row.expense.userId === null);
+  const ownerFilteredRows = expenseOwnerFilterId === null
+    ? selectionRows
+    : selectionRows.filter(row => row.expense.userId === expenseOwnerFilterId);
+  const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
+  const myExpenseRows = rows.filter(row => row.expense.userId === activeUser?.id);
   const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
   $("#total-spend").previousElementSibling.textContent = selectedCard
@@ -301,10 +360,17 @@ function renderDashboard() {
   const chartTotals = [...totalsByOwner.values()];
   const max = Math.max(...chartTotals.map(row => row.total), 1);
   $("#user-chart").innerHTML = chartTotals.length ? chartTotals.map(row => `
-    <div class="bar-row"><span>${escapeHTML(row.user.name)}</span>
+    <button type="button" class="bar-row chart-link" data-expense-user="${escapeHTML(row.user.id)}" aria-label="Ver compras de ${escapeHTML(row.user.name)}">
+      <span>${escapeHTML(row.user.name)}</span>
       <div class="bar"><div style="width:${row.total / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div>
       <span class="bar-value">${money(row.total)}</span>
-    </div>`).join("") : '<div class="empty">Adicione membros para acompanhar os gastos.</div>';
+    </button>`).join("") : '<div class="empty">Adicione membros para acompanhar os gastos.</div>';
+  $("#user-chart").querySelectorAll("[data-expense-user]").forEach(button => button.addEventListener("click", () => {
+    openExpenseResults({
+      ownerId: button.dataset.expenseUser,
+      showAllRecords: button.dataset.expenseUser !== ""
+    });
+  }));
   const cardTotals = cards.map(card => ({
     card,
     total: monthRows
@@ -313,16 +379,37 @@ function renderDashboard() {
   }));
   const cardMax = Math.max(...cardTotals.map(row => row.total), 1);
   $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => `
-    <div class="bar-row card-bar-row">
+    <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="Ver registros da fatura do cartão ${escapeHTML(row.card.name)}">
       <span>${escapeHTML(row.card.name)}</span>
       <div class="bar"><div style="width:${row.total / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
       <span class="bar-value">${money(row.total)}</span>
-    </div>`).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
-  renderExpenseList("recent-list", rows.slice().reverse().slice(0, 5));
+    </button>`).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
+  $("#card-chart").querySelectorAll("[data-expense-card]").forEach(button => button.addEventListener("click", () => {
+    openExpenseResults({ cardId: button.dataset.expenseCard, showAllRecords: true });
+  }));
+  const selectedOwner = expenseOwnerFilterId === null
+    ? null
+    : expenseOwnerFilterId === ""
+      ? "Sem responsável"
+      : getUser(expenseOwnerFilterId)?.name || "Membro";
+  $("#selection-expense-title").textContent = selectedOwner
+    ? `Compras de ${selectedOwner}`
+    : expenseRecordsMode
+      ? "Registros da fatura"
+      : "Compras e parcelas";
+  $("#clear-expense-owner-filter").hidden = !selectedOwner && !expenseRecordsMode;
+  $("#clear-expense-owner-filter").textContent = selectedOwner ? "Limpar filtro" : "Voltar à seleção";
   renderExpenseList(
     "all-expenses",
     visibleExpenseRows.slice().reverse(),
-    visibleExpenseRows.length !== rows.length
+    visibleExpenseRows.length !== ownerFilteredRows.length,
+    "Nenhuma compra nesta fatura"
+  );
+  renderExpenseList(
+    "my-expenses-list",
+    myExpenseRows.slice().reverse(),
+    false,
+    "Você ainda não tem compras nesta fatura."
   );
 }
 
@@ -331,6 +418,11 @@ document.querySelectorAll(".expense-filter").forEach(input =>
 );
 $("#clear-expense-filters").addEventListener("click", () => {
   document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
+  renderDashboard();
+});
+$("#clear-expense-owner-filter").addEventListener("click", () => {
+  expenseOwnerFilterId = null;
+  expenseRecordsMode = false;
   renderDashboard();
 });
 
@@ -446,7 +538,7 @@ async function refreshSession() {
   applySession(data);
 }
 
-$("#login-form").addEventListener("submit", async event => {
+onSubmit("#login-form", async event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   try {
@@ -462,7 +554,7 @@ $("#login-form").addEventListener("submit", async event => {
 });
 
 $("#open-signup").addEventListener("click", () => open("#signup-modal"));
-$("#signup-form").addEventListener("submit", async event => {
+onSubmit("#signup-form", async event => {
   event.preventDefault();
   $("#signup-error").textContent = "";
   const formElement = event.currentTarget;
@@ -487,7 +579,7 @@ $("#signup-form").addEventListener("submit", async event => {
 });
 
 $("#open-forgot-password").addEventListener("click", () => open("#forgot-password-modal"));
-$("#forgot-password-form").addEventListener("submit", async event => {
+onSubmit("#forgot-password-form", async event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   try {
@@ -500,7 +592,7 @@ $("#forgot-password-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-$("#reset-password-form").addEventListener("submit", async event => {
+onSubmit("#reset-password-form", async event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const password = String(form.get("password"));
@@ -528,6 +620,20 @@ $("#logout").addEventListener("click", async () => {
   $("#login-screen").hidden = false;
 });
 
+document.querySelectorAll("[data-expense-subpage]").forEach(button => button.addEventListener("click", () => {
+  expenseSubpage = button.dataset.expenseSubpage;
+  document.querySelectorAll("[data-expense-subpage]").forEach(item => {
+    const isActive = item === button;
+    item.classList.toggle("active", isActive);
+    item.setAttribute("aria-pressed", String(isActive));
+  });
+  $("#expense-selection").classList.toggle("active", expenseSubpage === "selection");
+  $("#my-expenses").classList.toggle("active", expenseSubpage === "mine");
+  if ($("#expenses").classList.contains("active")) {
+    $("#page-title").textContent = expenseSubpage === "mine" ? "Minhas compras" : "Seleção de compras";
+  }
+}));
+
 document.querySelectorAll(".nav-item").forEach(button => button.addEventListener("click", () => {
   document.querySelectorAll(".nav-item").forEach(item => item.classList.toggle("active", item === button));
   document.querySelectorAll(".page").forEach(page => page.classList.toggle("active", page.id === button.dataset.page));
@@ -535,7 +641,13 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
   $("#dashboard-filters").classList.remove("open");
   $("#toggle-dashboard-filters").setAttribute("aria-expanded", "false");
   $("#toggle-dashboard-filters").setAttribute("aria-label", "Abrir filtros de fatura e cartão");
-  const titles = { dashboard: "Visão geral", expenses: "Compras", cards: "Cartões", users: "Usuários", invoice: "Importar fatura" };
+  const titles = {
+    dashboard: "Visão geral",
+    expenses: expenseSubpage === "mine" ? "Minhas compras" : "Seleção de compras",
+    cards: "Cartões",
+    users: "Usuários",
+    invoice: "Importar fatura"
+  };
   $("#page-title").textContent = titles[button.dataset.page];
 }));
 
@@ -577,7 +689,7 @@ function openProfile() {
 }
 $("#open-profile").addEventListener("click", openProfile);
 $("#open-profile-header").addEventListener("click", openProfile);
-$("#profile-form").addEventListener("submit", async event => {
+onSubmit("#profile-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -829,7 +941,7 @@ $("#generate-invite").addEventListener("click", async () => {
 });
 document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
 
-$("#expense-form").addEventListener("submit", async event => {
+onSubmit("#expense-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -855,7 +967,7 @@ $("#expense-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-$("#card-form").addEventListener("submit", async event => {
+onSubmit("#card-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -877,7 +989,7 @@ $("#card-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-$("#user-form").addEventListener("submit", async event => {
+onSubmit("#user-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -903,7 +1015,7 @@ $("#user-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-$("#category-form").addEventListener("submit", async event => {
+onSubmit("#category-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -919,7 +1031,7 @@ $("#category-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-$("#budget-form").addEventListener("submit", async event => {
+onSubmit("#budget-form", async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
@@ -996,8 +1108,10 @@ $("#invoice-file").addEventListener("change", async event => {
 });
 
 $("#import-selected").addEventListener("click", async () => {
+  if (importingExpenses) return;
   const selected = importedRows.filter(row => row.checked);
   if (!selected.length) return;
+  importingExpenses = true;
   const button = $("#import-selected");
   if (!$("#import-card").value) { alert("Selecione o cartão desta fatura."); return; }
   button.disabled = true;
@@ -1032,6 +1146,7 @@ $("#import-selected").addEventListener("click", async () => {
   } catch (error) {
     alert(error.message);
   } finally {
+    importingExpenses = false;
     $("#import-loading").hidden = true;
     button.removeAttribute("aria-busy");
     button.textContent = "Importar selecionadas";
