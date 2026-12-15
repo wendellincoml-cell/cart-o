@@ -253,6 +253,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
   if (!rows.length) {
     element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : emptyMessage}</div>`;
     if (elementId === "all-expenses") updateBulkDeleteControls();
+    if (elementId === "my-expenses-list") updateMyExpenseImageControls();
     return;
   }
   element.innerHTML = rows.map(({ expense, installment }) => {
@@ -272,7 +273,9 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       ? isAdmin || isUnassigned
         ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)}" />`
         : '<span class="expense-select-spacer"></span>'
-      : "";
+      : elementId === "my-expenses-list"
+        ? `<input type="checkbox" class="expense-select" data-my-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)} para gerar JPEG" />`
+        : "";
     const ownerSelect = isAdmin
       ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
           <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
@@ -316,6 +319,11 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       checkbox.addEventListener("change", updateBulkDeleteControls)
     );
     updateBulkDeleteControls();
+  } else if (elementId === "my-expenses-list") {
+    element.querySelectorAll("[data-my-expense-select]").forEach(checkbox =>
+      checkbox.addEventListener("change", updateMyExpenseImageControls)
+    );
+    updateMyExpenseImageControls();
   }
 }
 
@@ -373,6 +381,90 @@ function updateBulkDeleteControls() {
   claimButton.textContent = selectedCount
     ? `Selecionar para mim (${selectedCount})`
     : "Selecionar para mim";
+}
+
+function updateMyExpenseImageControls() {
+  const checkboxes = [...$("#my-expenses-list").querySelectorAll("[data-my-expense-select]")];
+  const selectedCount = checkboxes.filter(checkbox => checkbox.checked).length;
+  const selectAll = $("#select-all-my-expenses");
+  selectAll.disabled = checkboxes.length === 0;
+  selectAll.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+  const downloadButton = $("#download-my-expenses-jpeg");
+  downloadButton.disabled = selectedCount === 0;
+  downloadButton.textContent = selectedCount ? `Gerar JPEG (${selectedCount})` : "Gerar JPEG";
+}
+
+function fitCanvasText(context, value, maxWidth) {
+  let text = String(value ?? "");
+  if (context.measureText(text).width <= maxWidth) return text;
+  while (text.length && context.measureText(`${text}…`).width > maxWidth) text = text.slice(0, -1);
+  return `${text}…`;
+}
+
+async function buildMyExpensesJpeg(rows) {
+  const width = 1200;
+  const padding = 64;
+  const rowHeight = 100;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = 330 + rows.length * rowHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Não foi possível preparar a imagem neste navegador.");
+
+  context.fillStyle = "#f5f3ee";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = "#2c2a35";
+  context.font = "700 40px Arial, sans-serif";
+  context.fillText("Minhas compras", padding, 76);
+  context.fillStyle = "#686575";
+  context.font = "22px Arial, sans-serif";
+  context.fillText(`${activeUser?.name || "Usuário"} · Fatura ${billMonth}`, padding, 116);
+
+  const totalCents = rows.reduce(
+    (sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100),
+    0
+  );
+  context.fillStyle = "#ffffff";
+  context.fillRect(padding, 150, width - padding * 2, 78);
+  context.fillStyle = "#686575";
+  context.font = "20px Arial, sans-serif";
+  context.fillText(`${rows.length} ${rows.length === 1 ? "compra selecionada" : "compras selecionadas"}`, padding + 24, 182);
+  context.fillStyle = "#5d49bd";
+  context.font = "700 28px Arial, sans-serif";
+  context.textAlign = "right";
+  context.fillText(money(totalCents / 100), width - padding - 24, 198);
+  context.textAlign = "left";
+
+  rows.forEach((row, index) => {
+    const { expense, installment } = row;
+    const top = 246 + index * rowHeight;
+    context.fillStyle = "#ffffff";
+    context.fillRect(padding, top, width - padding * 2, 88);
+    context.fillStyle = "#2c2a35";
+    context.font = "700 22px Arial, sans-serif";
+    context.fillText(fitCanvasText(context, expense.description, 700), padding + 22, top + 34);
+    context.fillStyle = "#686575";
+    context.font = "17px Arial, sans-serif";
+    const date = new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR");
+    const installmentLabel = installment.count > 1
+      ? ` · Parcela ${installment.number}/${installment.count}`
+      : "";
+    context.fillText(fitCanvasText(context, `${getCard(expense.cardId).name} · ${date}${installmentLabel}`, 700), padding + 22, top + 64);
+    context.fillStyle = "#2c2a35";
+    context.font = "700 22px Arial, sans-serif";
+    context.textAlign = "right";
+    context.fillText(money(getUserExpenseAmount(row, activeUser?.id)), width - padding - 22, top + 52);
+    context.textAlign = "left";
+  });
+
+  const blob = await new Promise((resolve, reject) => {
+    canvas.toBlob(image => {
+      if (image) resolve(image);
+      else reject(new Error("O navegador não conseguiu gerar o arquivo JPEG."));
+    }, "image/jpeg", 0.92);
+  });
+  return blob;
 }
 
 function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) {
@@ -506,6 +598,12 @@ $("#select-all-expenses").addEventListener("change", event => {
     checkbox.checked = event.currentTarget.checked;
   });
   updateBulkDeleteControls();
+});
+$("#select-all-my-expenses").addEventListener("change", event => {
+  $("#my-expenses-list").querySelectorAll("[data-my-expense-select]").forEach(checkbox => {
+    checkbox.checked = event.currentTarget.checked;
+  });
+  updateMyExpenseImageControls();
 });
 $("#claim-selected-expenses").addEventListener("click", async () => {
   const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
@@ -757,6 +855,29 @@ $("#download-monthly-report").addEventListener("click", () => {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 0);
+});
+$("#download-my-expenses-jpeg").addEventListener("click", async () => {
+  const selectedIds = new Set(
+    [...$("#my-expenses-list").querySelectorAll("[data-my-expense-select]:checked")]
+      .map(checkbox => checkbox.dataset.myExpenseSelect)
+  );
+  const rows = getDashboardRows(expenses, billMonth, dashboardCardId)
+    .filter(row => selectedIds.has(row.expense.id) && getUserExpenseAmount(row, activeUser?.id) > 0);
+  if (!rows.length) return;
+
+  try {
+    const blob = await buildMyExpensesJpeg(rows);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `minhas-compras-${billMonth}.jpg`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    alert(error.message);
+  }
 });
 
 const open = selector => $(selector).showModal();

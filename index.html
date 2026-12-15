@@ -35,6 +35,7 @@
     .text-action.danger { color:#bd3f45; }
     .expense-info .expense-owner-select { display:block; max-width:190px; margin:7px 0 0; padding:6px 8px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); font:inherit; font-size:11px; }
     #all-expenses .expense-item { grid-template-columns:20px 38px minmax(0,1fr) auto; }
+    #my-expenses-list .expense-item { grid-template-columns:20px 38px minmax(0,1fr) auto; }
     .expense-select { width:17px; height:17px; margin:0; accent-color:var(--purple); cursor:pointer; }
     .expense-select-spacer { width:17px; }
     .bulk-expense-actions { display:flex; align-items:center; gap:12px; }
@@ -119,6 +120,7 @@
       .bar-row { grid-template-columns:minmax(48px,.75fr) minmax(0,1fr) auto; gap:8px; }
       .expense-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; }
       #all-expenses .expense-item { grid-template-columns:18px 32px minmax(0,1fr) auto; gap:6px; }
+      #my-expenses-list .expense-item { grid-template-columns:18px 32px minmax(0,1fr) auto; gap:6px; }
       .expense-info .expense-owner-select { max-width:100%; }
       .login-card { padding:24px; }
       .login-card input, form input, form select { font-size:16px; }
@@ -197,7 +199,7 @@
         </div>
         <div id="my-expenses" class="expense-subpage">
           <div class="panel">
-            <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras atribuídas a você</h3></div></div>
+            <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras atribuídas a você</h3></div><div class="bulk-expense-actions"><label><input id="select-all-my-expenses" type="checkbox" disabled /> Selecionar todas</label><button id="download-my-expenses-jpeg" class="secondary" type="button" disabled>Gerar JPEG</button></div></div>
             <div class="expenses-total"><span>Total exibido (<span id="my-expenses-visible-count">0</span>)</span><strong id="my-expenses-total">R$ 0,00</strong></div>
             <div id="my-expenses-list" class="expense-list"></div>
           </div>

@@ -79,3 +79,26 @@ test("my purchases shows the total assigned to the signed-in user", async ({ pag
   await expect(page.locator("#my-expenses-list")).toContainText("Minha compra");
   await expect(page.locator("#my-expenses-total")).toHaveText("R$ 137,25");
 });
+
+test("my purchases exports only selected items as a JPEG", async ({ page }) => {
+  await loginAsAdmin(page);
+  const description = `Imagem compra ${Date.now()}`;
+  await createExpense(page, description, "user-voce");
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+  await page.locator('[data-page="expenses"]').click();
+  await page.locator('[data-expense-subpage="mine"]').click();
+
+  const exportButton = page.locator("#download-my-expenses-jpeg");
+  await expect(exportButton).toBeDisabled();
+  await page.locator(`[data-my-expense-select][aria-label="Selecionar ${description} para gerar JPEG"]`).check();
+  await expect(exportButton).toBeEnabled();
+  const downloadPromise = page.waitForEvent("download");
+  await exportButton.click();
+  const download = await downloadPromise;
+
+  expect(download.suggestedFilename()).toMatch(/^minhas-compras-\d{4}-\d{2}\.jpg$/);
+  const jpeg = await readFile(await download.path());
+  expect(jpeg.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+  expect(jpeg.subarray(-2)).toEqual(Buffer.from([0xff, 0xd9]));
+});
