@@ -1,5 +1,6 @@
 import { parseCSV, parsePdfLines } from "./invoice-import.js";
 import { installmentForMonth } from "./expense-installments.js";
+import { filterExpenseRows } from "./expense-filters.js";
 
 let users = [];
 let cards = [];
@@ -180,14 +181,15 @@ function renderOptions() {
   ).join("");
 }
 
-function renderExpenseList(elementId, rows) {
+function renderExpenseList(elementId, rows, hasActiveFilters = false) {
   const element = $(`#${elementId}`);
   if (elementId === "all-expenses") {
     const total = rows.reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0) / 100;
     $("#expenses-total").textContent = money(total);
+    $("#expenses-visible-count").textContent = rows.length;
   }
   if (!rows.length) {
-    element.innerHTML = '<div class="empty">Nenhuma compra nesta fatura</div>';
+    element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : "Nenhuma compra nesta fatura"}</div>`;
     if (elementId === "all-expenses") updateBulkDeleteControls();
     return;
   }
@@ -267,6 +269,13 @@ function renderDashboard() {
   const rows = dashboardCardId === "all"
     ? monthRows
     : monthRows.filter(row => row.expense.cardId === dashboardCardId);
+  const visibleExpenseRows = filterExpenseRows(rows, {
+    name: $("#expense-filter-name").value,
+    minimumAmount: $("#expense-filter-minimum").value,
+    maximumAmount: $("#expense-filter-maximum").value,
+    fromDate: $("#expense-filter-from").value,
+    toDate: $("#expense-filter-to").value
+  });
   const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
   $("#total-spend").previousElementSibling.textContent = selectedCard
@@ -310,8 +319,20 @@ function renderDashboard() {
       <span class="bar-value">${money(row.total)}</span>
     </div>`).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
   renderExpenseList("recent-list", rows.slice().reverse().slice(0, 5));
-  renderExpenseList("all-expenses", rows.slice().reverse());
+  renderExpenseList(
+    "all-expenses",
+    visibleExpenseRows.slice().reverse(),
+    visibleExpenseRows.length !== rows.length
+  );
 }
+
+document.querySelectorAll(".expense-filter").forEach(input =>
+  input.addEventListener("input", renderDashboard)
+);
+$("#clear-expense-filters").addEventListener("click", () => {
+  document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
+  renderDashboard();
+});
 
 $("#select-all-expenses").addEventListener("change", event => {
   $("#all-expenses").querySelectorAll("[data-expense-select]").forEach(checkbox => {
