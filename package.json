@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env scripts/validate-production.js && node --env-file-if-exists=.env server.js",
     "dev": "node --env-file-if-exists=.env --watch server.js",
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node test/e2e/run.js",
     "migrate:postgres": "node --env-file-if-exists=.env scripts/migrate-to-postgres.js",
     "backup:postgres": "node --env-file-if-exists=.env scripts/backup-postgres.js",
     "restore:postgres": "node --env-file-if-exists=.env scripts/restore-postgres.js"
@@ -18,5 +19,8 @@
     "helmet": "^8.1.0",
     "nodemailer": "^10.6.6",
     "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
   }
 }

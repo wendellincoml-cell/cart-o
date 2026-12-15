@@ -1,0 +1,69 @@
+import { test, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+
+async function loginAsAdmin(page) {
+  await page.goto("/");
+  await page.locator('#login-form [name="email"]').fill("voce@familia.com");
+  await page.locator('#login-form [name="password"]').fill("demo123");
+  await page.locator("#login-form button[type=submit]").click();
+  await expect(page.locator("#dashboard")).toHaveClass(/active/);
+}
+
+async function createExpense(page, description) {
+  await page.locator("#open-expense").click();
+  await page.locator('#expense-form [name="description"]').fill(description);
+  await page.locator('#expense-form [name="amount"]').fill("137.25");
+  await page.locator('#expense-form [name="date"]').fill(new Date().toISOString().slice(0, 10));
+  await page.locator('#expense-form [name="user"]').selectOption("user-ana");
+  await page.locator('#expense-form [name="card"]').selectOption("card-nubank");
+  await page.locator('#expense-form [name="installments"]').selectOption("1");
+}
+
+test("user and card charts navigate to filtered purchases and report exports to CSV", async ({ page }) => {
+  await loginAsAdmin(page);
+  const description = `Compra E2E ${Date.now()}`;
+  await createExpense(page, description);
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+
+  await page.locator('[data-expense-user="user-ana"]').click();
+  await expect(page.locator("#selection-expense-title")).toHaveText("Compras de Ana");
+  await expect(page.locator("#all-expenses")).toContainText(description);
+
+  await page.locator('[data-page="dashboard"]').click();
+  await page.locator('[data-expense-card="card-nubank"]').click();
+  await expect(page.locator("#selection-expense-title")).toHaveText("Registros da fatura");
+  await expect(page.locator("#dashboard-card")).toHaveValue("card-nubank");
+  await expect(page.locator("#all-expenses")).toContainText(description);
+  await page.locator("#clear-all-expense-context").click();
+  await expect(page.locator("#dashboard-card")).toHaveValue("all");
+  await expect(page.locator("#clear-all-expense-context")).toBeHidden();
+
+  await page.locator('[data-page="dashboard"]').click();
+  await expect(page.locator("#monthly-report-owners")).toContainText("Ana");
+  await expect(page.locator("#monthly-report-cards")).toContainText("Nubank");
+  const downloadPromise = page.waitForEvent("download");
+  await page.locator("#download-monthly-report").click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toMatch(/^relatorio-compras-\d{4}-\d{2}\.csv$/);
+  const csv = await readFile(await download.path(), "utf8");
+  expect(csv).toContain('"Pessoa";"Ana"');
+  expect(csv).toContain('"Cartão";"Nubank"');
+});
+
+test("repeated form submission sends only one create request", async ({ page }) => {
+  await loginAsAdmin(page);
+  await createExpense(page, `Envio repetido ${Date.now()}`);
+  let createRequests = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/expenses") {
+      createRequests++;
+    }
+  });
+  await page.locator("#expense-form").evaluate(form => {
+    form.requestSubmit();
+    form.requestSubmit();
+  });
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+  expect(createRequests).toBe(1);
+});
