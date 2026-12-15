@@ -203,7 +203,8 @@ test("administrator can register a card invoice payment without changing future 
   assert.equal(futureInstallment.installment.amount, 60);
 
   const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
-  assert.equal(memberSession.invoicePayments[0].cardId, cardId);
+  assert.deepEqual(memberSession.invoicePayments, []);
+  assert.ok(!memberSession.expenses.some(expense => expense.id === expenseId));
 
   await db.run("DELETE FROM user_card_access WHERE user_id = 'user-ana' AND card_id = ?", [cardId]);
   await db.run("DELETE FROM expenses WHERE id = ?", [expenseId]);
@@ -456,14 +457,21 @@ test("purchase can be split among users authorized for its card", async () => {
   });
   assert.equal(split.status, 200);
   const sharedExpense = await split.json();
-  assert.deepEqual(sharedExpense.shares.map(share => share.userId), ["user-ana", "user-voce"]);
-  assert.deepEqual(sharedExpense.shares.map(share => share.amount), [5.01, 5]);
-  assert.equal(sharedExpense.shares.reduce((sum, share) => sum + share.amount, 0), 10.01);
+  // Membro só enxerga a própria parte; a divisão completa fica no banco/admin.
+  assert.deepEqual(sharedExpense.shares.map(share => share.userId), ["user-ana"]);
+  assert.deepEqual(sharedExpense.shares.map(share => share.amount), [5.01]);
+  assert.equal(sharedExpense.amount, 5.01);
   assert.equal(await db.get("SELECT user_id FROM expenses WHERE id = ?", [expense.id]).then(row => row.user_id), null);
+  assert.deepEqual(
+    (await db.all("SELECT user_id, amount FROM expense_shares WHERE expense_id = ? ORDER BY user_id", [expense.id]))
+      .map(share => [share.user_id, share.amount]),
+    [["user-ana", 5.01], ["user-voce", 5]]
+  );
 
   const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   const memberExpense = memberSession.expenses.find(item => item.id === expense.id);
-  assert.deepEqual(memberExpense.shares.map(share => share.userId), ["user-ana", "user-voce"]);
+  assert.deepEqual(memberExpense.shares.map(share => share.userId), ["user-ana"]);
+  assert.equal(memberExpense.amount, 5.01);
 
   const assignToMember = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
     method: "PATCH",
@@ -491,8 +499,12 @@ test("member session exposes only the member's expenses", async () => {
   assert.equal(session.users[0].email, "ana@familia.com");
   assert.deepEqual(session.cards.map(card => card.id), ["card-nubank"]);
   assert.ok(session.expenses.every(expense => expense.cardId === "card-nubank"));
-  assert.ok(session.expenses.some(expense => expense.id === "expense-1" && expense.userId === "user-voce"));
+  assert.ok(!session.expenses.some(expense => expense.id === "expense-1"));
+  assert.ok(session.expenses.every(expense =>
+    expense.userId === "user-ana" || expense.userId === null));
   assert.ok(session.expenses.some(expense => expense.id === importedExpenseId && expense.userId === null));
+  assert.deepEqual(session.invoicePayments, []);
+  assert.deepEqual(session.budgets, []);
 });
 
 test("member can claim an unassigned purchase and administrator can reassign it", async () => {
@@ -607,7 +619,7 @@ test("administrator can grant multiple cards and revoke a member's access", asyn
   assert.equal(grant.status, 200);
   let session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   assert.deepEqual(new Set(session.cards.map(card => card.id)), new Set(["card-nubank", "card-mercado"]));
-  assert.ok(session.expenses.some(expense => expense.id === "expense-3"));
+  assert.ok(!session.expenses.some(expense => expense.id === "expense-3"));
 
   const revoke = await fetch(`${baseUrl}/api/users/user-ana`, {
     method: "PATCH",
@@ -619,6 +631,122 @@ test("administrator can grant multiple cards and revoke a member's access", asyn
   assert.deepEqual(session.cards.map(card => card.id), ["card-mercado"]);
   assert.ok(session.expenses.every(expense => expense.cardId === "card-mercado"));
   assert.ok(!session.expenses.some(expense => expense.cardId === "card-nubank"));
+});
+
+test("member privacy: own, unassigned and own share only; admin unchanged", async () => {
+  const suffix = randomUUID().slice(0, 8);
+  const cardId = `card-privacy-${suffix}`;
+  const ids = {
+    admin: `expense-privacy-admin-${suffix}`,
+    other: `expense-privacy-other-${suffix}`,
+    own: `expense-privacy-own-${suffix}`,
+    unassigned: `expense-privacy-unassigned-${suffix}`,
+    shared: `expense-privacy-shared-${suffix}`
+  };
+  const now = new Date().toISOString();
+  await db.run(
+    "INSERT INTO cards (id, family_id, name, digits, limit_amount, closing_day, due_day, created_at) VALUES (?, 'family-demo', 'Cartão privacidade', '7777', 9000, 3, 10, ?)",
+    [cardId, now]
+  );
+  await db.run("INSERT INTO user_card_access (user_id, card_id) VALUES ('user-ana', ?)", [cardId]);
+  const insertExpense = (id, description, amount, userId) => db.run(`
+    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, installments, status, created_at)
+    VALUES (?, 'family-demo', ?, ?, '2026-12-05', ?, ?, 1, 'planned', ?)
+  `, [id, description, amount, userId, cardId, now]);
+  await insertExpense(ids.admin, "Compra do admin sigilosa", 111, "user-voce");
+  await insertExpense(ids.other, "Compra de outro membro sigilosa", 222, "user-carlos");
+  await insertExpense(ids.own, "Compra da Ana", 33, "user-ana");
+  await insertExpense(ids.unassigned, "Compra sem responsável reivindicável", 44, null);
+  await insertExpense(ids.shared, "Compra dividida da Ana", 100, null);
+  await db.run("INSERT INTO expense_shares (expense_id, user_id, amount) VALUES (?, 'user-ana', 50)", [ids.shared]);
+  await db.run("INSERT INTO expense_shares (expense_id, user_id, amount) VALUES (?, 'user-carlos', 50)", [ids.shared]);
+  await db.run(`
+    INSERT INTO invoice_payments (id, family_id, card_id, invoice_month, paid_amount_cents, paid_at, paid_by)
+    VALUES (?, 'family-demo', ?, '2026-12', 55000, ?, 'user-voce')
+  `, [randomUUID(), cardId, now]);
+
+  try {
+    const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } })
+      .then(response => response.json());
+    const visible = session.expenses.filter(expense => expense.cardId === cardId);
+    assert.deepEqual(new Set(visible.map(expense => expense.id)),
+      new Set([ids.own, ids.unassigned, ids.shared]));
+    const serialized = JSON.stringify(session);
+    assert.ok(!serialized.includes("sigilosa"));
+    assert.ok(!serialized.includes("Carlos"));
+    assert.ok(!serialized.includes("user-carlos"));
+    const shared = visible.find(expense => expense.id === ids.shared);
+    assert.equal(shared.amount, 50);
+    assert.deepEqual(shared.shares.map(share => [share.userId, share.amount]), [["user-ana", 50]]);
+    assert.equal(session.cards.find(card => card.id === cardId).limitAmount, null);
+    assert.deepEqual(session.invoicePayments, []);
+    assert.deepEqual(session.budgets, []);
+    assert.deepEqual(session.users.map(user => user.id), ["user-ana"]);
+
+    // Admin continua vendo tudo, inclusive limite e pagamento.
+    const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } })
+      .then(response => response.json());
+    const adminVisible = adminSession.expenses.filter(expense => expense.cardId === cardId);
+    assert.equal(adminVisible.length, 5);
+    assert.equal(adminVisible.find(expense => expense.id === ids.shared).amount, 100);
+    assert.equal(adminVisible.find(expense => expense.id === ids.shared).shares.length, 2);
+    assert.equal(adminSession.cards.find(card => card.id === cardId).limitAmount, 9000);
+    assert.ok(adminSession.invoicePayments.some(payment => payment.cardId === cardId));
+
+    // Bulk-assign não rouba compra dividida, nem sendo participante.
+    const bulkShared = await fetch(`${baseUrl}/api/expenses/bulk-assign-to-me`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ ids: [ids.shared] })
+    });
+    assert.equal(bulkShared.status, 403);
+    assert.equal((await db.get("SELECT user_id FROM expenses WHERE id = ?", [ids.shared])).user_id, null);
+    assert.equal((await db.all("SELECT user_id FROM expense_shares WHERE expense_id = ?", [ids.shared])).length, 2);
+
+    // Membro participante não edita valor/dados da dividida.
+    const editShared = await fetch(`${baseUrl}/api/expenses/${ids.shared}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ amount: 50 })
+    });
+    assert.equal(editShared.status, 403);
+    assert.equal((await db.get("SELECT amount FROM expenses WHERE id = ?", [ids.shared])).amount, 100);
+
+    // Membro não atribui compra sem responsável para outra pessoa:
+    // o servidor força o responsável para ele mesmo.
+    const assignOther = await fetch(`${baseUrl}/api/expenses/${ids.unassigned}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ userId: "user-carlos" })
+    });
+    assert.equal(assignOther.status, 200);
+    assert.equal((await assignOther.json()).userId, "user-ana");
+
+    // Criar dividida como membro: resposta só com a parte dele.
+    const created = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        description: "Dividida criada pela Ana",
+        amount: 90,
+        date: "2026-12-06",
+        cardId,
+        installments: 1,
+        splitAmongCardMembers: true
+      })
+    });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    assert.deepEqual(createdBody.shares.map(share => share.userId), ["user-ana"]);
+    assert.equal(createdBody.amount, createdBody.shares[0].amount);
+    assert.ok(createdBody.amount < 90);
+    await db.run("DELETE FROM expenses WHERE id = ?", [createdBody.id]);
+  } finally {
+    await db.run("DELETE FROM invoice_payments WHERE card_id = ?", [cardId]);
+    await db.run("DELETE FROM expenses WHERE card_id = ?", [cardId]);
+    await db.run("DELETE FROM user_card_access WHERE card_id = ?", [cardId]);
+    await db.run("DELETE FROM cards WHERE id = ?", [cardId]);
+  }
 });
 
 test("admin session exposes all family expenses", async () => {

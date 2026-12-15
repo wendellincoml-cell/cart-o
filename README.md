@@ -24,6 +24,8 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Compras importadas ficam sem responsável até que os membros as selecionem; a importação permite escolher o cartão da fatura
 - A seleção de compras pode ser filtrada por membro ou por lançamentos sem responsável
 - Compras podem ser divididas igualmente entre os usuários autorizados no cartão; o lançamento permanece único e centavos restantes são distribuídos de forma determinística
+- Privacidade entre membros: cada membro só vê as próprias compras, a própria parte nas divididas e as compras sem responsável dos cartões liberados (para reivindicar as suas); valores, nomes e totais dos outros membros não são enviados ao navegador dele
+- Botão “Como usar” na Visão geral com passo a passo em linguagem simples (versão do membro e do administrador) e chamada quando há compras aguardando identificação
 - Criações e importações usam chaves de idempotência para que reenvios da mesma operação não dupliquem registros
 - Responsividade para celular e desktop
 - Instalação como PWA em dispositivos compatíveis
@@ -117,9 +119,9 @@ O PWA permite abrir a interface básica sem conexão, mas despesas e demais dado
 
 - Administradores podem visualizar e alterar registros de todos os membros.
 - Administradores podem gerenciar membros, cartões, categorias e orçamentos.
-- Administradores definem quais cartões cada membro pode acessar; membros começam sem acesso e visualizam as faturas autorizadas.
+- Administradores definem quais cartões cada membro pode acessar; membros começam sem acesso e, nos cartões liberados, veem somente as próprias compras, a própria parte nas compras divididas e as compras sem responsável para reivindicar. O servidor não envia ao membro compras, nomes, partes, totais, limite do cartão nem pagamentos de fatura de outras pessoas; o resumo mensal, os gráficos e o CSV do membro mostram só os valores dele (“Você deve neste mês”).
 - O administrador pode liberar um ou vários cartões na edição do membro; quem entra por convite começa sem acesso até essa configuração.
-- Membros podem alterar suas próprias compras e selecionar compras importadas sem responsável nos cartões liberados; administradores visualizam e alteram todas.
+- Membros podem alterar suas próprias compras e selecionar compras importadas sem responsável nos cartões liberados (em lote ou uma a uma); compra dividida não pode ser reivindicada em lote nem ter os dados editados pelo membro — ele só mantém a divisão ou fica com ela sozinho. Administradores visualizam e alteram todas.
 - Quem criou uma família individual por engano pode abrir **Perfil** e vincular a conta com um código de convite ainda válido. Os dados e compras existentes são transferidos para a família do convite; o administrador poderá visualizá-los. A vinculação só é permitida quando a conta ainda é a única usuária da família original.
 - Ao registrar uma compra, o membro é vinculado automaticamente à própria conta, mesmo que envie outro responsável na requisição.
 - Administradores podem revisar e reatribuir qualquer compra; as parcelas futuras acompanham o responsável selecionado.

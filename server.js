@@ -190,6 +190,16 @@ const publicUser = user => ({
   avatar: user.avatar || "person"
 });
 
+// Privacidade entre membros: para quem não é admin, uma compra dividida é
+// exposta somente com a parte do próprio membro — o valor passa a ser a
+// parte dele e nenhuma linha/nome/valor de outro participante é enviado.
+const sanitizeExpenseForRequester = (expense, requester) => {
+  if (!expense || requester?.role === "admin" || !expense.shares?.length) return expense;
+  const ownShare = expense.shares.find(share => share.userId === requester.id);
+  if (!ownShare) return { ...expense, amount: 0, userName: null, shares: [] };
+  return { ...expense, amount: ownShare.amount, userName: null, shares: [ownShare] };
+};
+
 const familyStatement = async (familyId, requester) => {
   const familyUsers = requester.role === "admin"
     ? await db.all("SELECT id, name, email, role, color, avatar FROM users WHERE family_id = ?", [familyId])
@@ -215,7 +225,7 @@ const familyStatement = async (familyId, requester) => {
     ? await db.all("SELECT id, name, digits, limit_amount AS \"limitAmount\", closing_day AS \"closingDay\", due_day AS \"dueDay\" FROM cards WHERE family_id = ?", [familyId])
     : await db.all(`
         SELECT cards.id, cards.name, cards.digits,
-               cards.limit_amount AS "limitAmount",
+               NULL AS "limitAmount",
                cards.closing_day AS "closingDay",
                cards.due_day AS "dueDay"
         FROM cards
@@ -248,7 +258,17 @@ const familyStatement = async (familyId, requester) => {
         LEFT JOIN users ON users.id = expenses.user_id
         WHERE expenses.family_id = ?
           AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
-      `, [familyId, requester.id]);
+          AND (
+            expenses.user_id = ?
+            OR (expenses.user_id IS NULL AND NOT EXISTS (
+              SELECT 1 FROM expense_shares shares WHERE shares.expense_id = expenses.id
+            ))
+            OR EXISTS (
+              SELECT 1 FROM expense_shares shares
+              WHERE shares.expense_id = expenses.id AND shares.user_id = ?
+            )
+          )
+      `, [familyId, requester.id, requester.id, requester.id]);
   const shareRows = requester.role === "admin"
     ? await db.all(`
         SELECT shares.expense_id AS "expenseId", shares.user_id AS "userId",
@@ -266,9 +286,10 @@ const familyStatement = async (familyId, requester) => {
         JOIN users ON users.id = shares.user_id
         JOIN expenses ON expenses.id = shares.expense_id
         WHERE expenses.family_id = ?
+          AND shares.user_id = ?
           AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
         ORDER BY shares.expense_id, shares.user_id
-      `, [familyId, requester.id]);
+      `, [familyId, requester.id, requester.id]);
   const sharesByExpense = new Map();
   for (const share of shareRows) {
     const shares = sharesByExpense.get(share.expenseId) || [];
@@ -276,6 +297,7 @@ const familyStatement = async (familyId, requester) => {
     sharesByExpense.set(share.expenseId, shares);
   }
   for (const expense of expenseRows) expense.shares = sharesByExpense.get(expense.id) || [];
+  const visibleExpenses = expenseRows.map(expense => sanitizeExpenseForRequester(expense, requester));
   const budgets = requester.role === "admin"
     ? await db.all(`
         SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount
@@ -293,18 +315,8 @@ const familyStatement = async (familyId, requester) => {
         LEFT JOIN users ON users.id = payments.paid_by
         WHERE payments.family_id = ?
       `, [familyId])
-    : await db.all(`
-        SELECT payments.id, payments.card_id AS "cardId",
-               payments.invoice_month AS "invoiceMonth",
-               payments.paid_amount_cents AS "paidAmountCents",
-               payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
-               users.name AS "paidByName"
-        FROM invoice_payments payments
-        LEFT JOIN users ON users.id = payments.paid_by
-        WHERE payments.family_id = ?
-          AND payments.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
-      `, [familyId, requester.id]);
-  return { users, cards, categories, expenses: expenseRows, budgets, invoicePayments };
+    : [];
+  return { users, cards, categories, expenses: visibleExpenses, budgets, invoicePayments };
 };
 
 const hasCardAccess = async (user, cardId) => user.role === "admin" ||
@@ -336,7 +348,7 @@ const saveExpenseShares = async (tx, expenseId, amount, userIds) => {
   return shares;
 };
 
-const getExpenseWithShares = async (tx, expenseId) => {
+const getExpenseWithShares = async (tx, expenseId, requester) => {
   const expense = await tx.get(`
     SELECT expenses.id, expenses.description, expenses.amount,
            expenses.purchase_date AS date, expenses.user_id AS "userId",
@@ -353,7 +365,7 @@ const getExpenseWithShares = async (tx, expenseId) => {
     WHERE shares.expense_id = ?
     ORDER BY shares.user_id
   `, [expenseId]);
-  return expense;
+  return sanitizeExpenseForRequester(expense, requester);
 };
 
 const validateCardIds = async (familyId, cardIds) => {
@@ -947,7 +959,7 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
     }
     return {
       status: 201,
-      body: await getExpenseWithShares(tx, id)
+      body: await getExpenseWithShares(tx, id, req.user)
     };
   });
   res.set("Idempotency-Replayed", String(response.replayed));
@@ -1066,6 +1078,22 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       ? currentShares.some(share => share.userId === req.user.id)
       : expense.user_id === null || expense.user_id === req.user.id;
     if (!canEdit) return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
+    if (currentlyShared) {
+      // O membro só enxerga a própria parte; editar valor/descrição/etc.
+      // corromperia a compra inteira. Ele pode selecionar só para si ou
+      // manter a divisão — o restante é com o administrador.
+      const changesSharedFields =
+        (req.body.description !== undefined && String(req.body.description).trim() !== expense.description) ||
+        (req.body.amount !== undefined && Number(req.body.amount) !== Number(expense.amount)) ||
+        (req.body.date !== undefined && req.body.date !== expense.purchase_date) ||
+        (req.body.cardId !== undefined && String(req.body.cardId) !== expense.card_id) ||
+        (req.body.categoryId !== undefined && (req.body.categoryId || null) !== expense.category_id) ||
+        (req.body.installments !== undefined && Number(req.body.installments) !== Number(expense.installments)) ||
+        (req.body.status !== undefined && req.body.status !== expense.status);
+      if (changesSharedFields) {
+        return res.status(403).json({ error: "Compra dividida: você pode selecionar só para você ou manter a divisão. Para editar os dados, peça ao administrador." });
+      }
+    }
   }
   const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
   const requestedSplit = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
@@ -1104,7 +1132,7 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expense.id]);
     }
   });
-  res.json(await getExpenseWithShares(db, expense.id));
+  res.json(await getExpenseWithShares(db, expense.id, req.user));
 });
 
 app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
@@ -1117,6 +1145,10 @@ app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
       const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
       if (!expense) return { error: "Uma ou mais compras selecionadas não foram encontradas.", status: 404 };
       if (req.user.role !== "admin") {
+        const shared = await tx.get("SELECT expense_id FROM expense_shares WHERE expense_id = ? LIMIT 1", [id]);
+        if (shared) {
+          return { error: "Compras divididas não podem ser selecionadas em lote.", status: 403 };
+        }
         if (expense.user_id !== null && expense.user_id !== req.user.id) {
           return { error: "Você só pode selecionar compras sem responsável ou que já sejam suas.", status: 403 };
         }
