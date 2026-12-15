@@ -17,6 +17,10 @@
     .card-picker select { padding:9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); font:inherit; }
     .content-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .card-bar-row { grid-template-columns:92px 1fr 92px; }
+    .invoice-card-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:10px; min-width:0; }
+    .invoice-paid-action { padding:8px 10px; font-size:11px; white-space:nowrap; }
+    .invoice-paid-status { display:grid; justify-items:end; gap:3px; white-space:nowrap; font-size:11px; }
+    .invoice-paid-status small { color:var(--muted); }
     .chart-link { width:100%; padding:0; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
     .chart-link:hover { background:#faf9f6; }
     .chart-link:focus-visible { outline:2px solid var(--purple); outline-offset:3px; }
@@ -117,6 +121,8 @@
       .card.summary h2 { font-size:clamp(21px,7vw,25px); overflow-wrap:anywhere; }
       .panel { padding:14px; }
       .bar-row { grid-template-columns:minmax(48px,.75fr) minmax(0,1fr) auto; gap:8px; }
+      .invoice-card-row { grid-template-columns:minmax(0,1fr); gap:8px; }
+      .invoice-paid-status { justify-items:start; }
       .expense-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; }
       #all-expenses .expense-item { grid-template-columns:18px 32px minmax(0,1fr) auto; gap:6px; }
       .expense-info .expense-owner-select { max-width:100%; }
@@ -164,13 +170,13 @@
 
       <section id="dashboard" class="page active">
         <div class="summary-grid">
-          <article class="card summary"><p>Total previsto nesta fatura</p><h2 id="total-spend">R$ 0,00</h2><span class="trend">Inclui parcelas deste mês</span></article>
+          <article class="card summary"><p>Saldo em aberto nesta fatura</p><h2 id="total-spend">R$ 0,00</h2><span class="trend">Inclui parcelas deste mês</span></article>
           <article class="card summary"><p>Compras na fatura</p><h2 id="purchase-count">0</h2><span id="installment-count">0 parceladas</span></article>
           <article class="card summary"><p>Cartões cadastrados</p><h2 id="card-count">0</h2><span>Em uso pela família</span></article>
         </div>
         <div class="content-grid">
           <article class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Gastos por pessoa</h3></div></div><div id="user-chart" class="chart"></div></article>
-          <article class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Previsto por cartão</h3></div></div><div id="card-chart" class="chart"></div></article>
+          <article class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Saldo em aberto por cartão</h3></div></div><div id="card-chart" class="chart"></div></article>
         </div>
         <article class="panel monthly-report">
           <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Resumo mensal</h3></div><button type="button" class="secondary" id="download-monthly-report">Baixar CSV</button></div>

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { getMonthExpenseRows } from "../expense-dashboard.js";
 
 process.env.DB_PATH = path.join(os.tmpdir(), `cart-o-test-${process.pid}.db`);
 process.env.SEED_DEMO_DATA = "true";
@@ -97,6 +98,85 @@ test("members start without card access and administrators can grant access", as
     })
   });
   assert.equal(unauthorizedPurchase.status, 403);
+});
+
+test("administrator can register a card invoice payment without changing future installments", async () => {
+  const invoiceMonth = "2030-01";
+  const cardId = randomUUID();
+  const expenseId = randomUUID();
+  await db.run(`
+    INSERT INTO cards (id, family_id, name, digits, created_at)
+    VALUES (?, 'family-demo', 'Cartão de teste de pagamento', '9999', ?)
+  `, [cardId, new Date().toISOString()]);
+  await db.run("INSERT INTO user_card_access (user_id, card_id) VALUES ('user-ana', ?)", [cardId]);
+  await db.run(`
+    INSERT INTO expenses
+      (id, family_id, description, amount, purchase_date, user_id, card_id,
+       category_id, installments, amount_is_installment, installment_start_month,
+       installment_start_number, status, created_at)
+    VALUES (?, 'family-demo', ?, 120, '2030-01-15', 'user-voce', ?,
+            NULL, 2, FALSE, NULL, 1, 'planned', ?)
+  `, [expenseId, `Parcela futura ${expenseId}`, cardId, new Date().toISOString()]);
+  const paymentUrl = `${baseUrl}/api/cards/${cardId}/invoice-payments`;
+
+  const unauthenticated = await fetch(paymentUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ month: invoiceMonth })
+  });
+  assert.equal(unauthenticated.status, 401);
+
+  const memberPayment = await fetch(paymentUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ month: invoiceMonth })
+  });
+  assert.equal(memberPayment.status, 403);
+
+  const invalidMonth = await fetch(paymentUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ month: "2030-13" })
+  });
+  assert.equal(invalidMonth.status, 400);
+
+  const response = await fetch(paymentUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ month: invoiceMonth })
+  });
+  assert.equal(response.status, 201);
+  const { invoicePayment } = await response.json();
+  assert.equal(invoicePayment.cardId, cardId);
+  assert.equal(invoicePayment.invoiceMonth, invoiceMonth);
+  assert.equal(invoicePayment.paidAmountCents, 6000);
+  assert.equal(invoicePayment.paidBy, "user-voce");
+  assert.ok(invoicePayment.paidAt);
+
+  const duplicate = await fetch(paymentUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ month: invoiceMonth })
+  });
+  assert.equal(duplicate.status, 409);
+
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
+  assert.equal(session.invoicePayments.length, 1);
+  assert.equal(session.expenses.find(expense => expense.id === expenseId).status, "planned");
+  const futureInstallment = getMonthExpenseRows(session.expenses, "2030-02")
+    .find(row => row.expense.id === expenseId);
+  assert.equal(futureInstallment.installment.amount, 60);
+
+  const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  assert.equal(memberSession.invoicePayments[0].cardId, cardId);
+
+  await db.run("DELETE FROM user_card_access WHERE user_id = 'user-ana' AND card_id = ?", [cardId]);
+  await db.run("DELETE FROM expenses WHERE id = ?", [expenseId]);
+  const deleteCard = await fetch(`${baseUrl}/api/cards/${cardId}`, {
+    method: "DELETE",
+    headers: { Cookie: cookie }
+  });
+  assert.equal(deleteCard.status, 409);
 });
 
 test("administrator can create a member with access to multiple cards", async () => {

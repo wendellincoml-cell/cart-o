@@ -15,6 +15,7 @@ let cards = [];
 let categories = [];
 let expenses = [];
 let budgets = [];
+let invoicePayments = [];
 let activeUser = null;
 let canLinkInvitation = false;
 let billMonth = new Date().toISOString().slice(0, 7);
@@ -137,6 +138,8 @@ const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "curr
 const monthKey = date => String(date || "").slice(0, 7);
 const getUser = id => users.find(user => user.id === id);
 const getCard = id => cards.find(card => card.id === id) || { name: "Cartão", digits: "0000" };
+const getInvoicePayment = (cardId, month) =>
+  invoicePayments.find(payment => payment.cardId === cardId && payment.invoiceMonth === month);
 const api = async (path, options = {}) => {
   const response = await fetch(path, {
     ...options,
@@ -202,6 +205,7 @@ function applySession(data) {
   categories = data.categories || [];
   expenses = data.expenses || [];
   budgets = data.budgets || [];
+  invoicePayments = data.invoicePayments || [];
   $("#login-screen").hidden = true;
   $("#app-shell").hidden = false;
   $("#sidebar-name").textContent = activeUser.name;
@@ -455,6 +459,29 @@ async function buildMyExpensesJpeg(rows) {
   return blob;
 }
 
+async function markInvoicePaid(button) {
+  const cardId = button.dataset.markInvoicePaid;
+  const invoiceMonth = button.dataset.invoiceMonth;
+  const card = getCard(cardId);
+  const amountCents = getMonthExpenseRows(expenses, invoiceMonth)
+    .filter(row => row.expense.cardId === cardId)
+    .reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0);
+  if (amountCents <= 0) return;
+  if (!confirm(`Registrar a fatura ${card.name} de ${invoiceMonth} como paga no valor de ${money(amountCents / 100)}?`)) return;
+
+  button.disabled = true;
+  try {
+    await api(`/api/cards/${encodeURIComponent(cardId)}/invoice-payments`, {
+      method: "POST",
+      body: JSON.stringify({ month: invoiceMonth })
+    });
+    await refreshSession();
+  } catch (error) {
+    alert(error.message);
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
 function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) {
   const showOwnPurchases = activeUser?.role !== "admin" && ownerId === activeUser?.id;
   expenseOwnerFilterId = showOwnPurchases ? null : ownerId;
@@ -490,12 +517,13 @@ function renderDashboard() {
   const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
   const myExpenseRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
   renderExpenseContext(filters);
-  const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
+  const totalCents = rows.reduce((sum, row) =>
+    sum + (getInvoicePayment(row.expense.cardId, billMonth) ? 0 : Math.round(row.installment.amount * 100)), 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
   $("#total-spend").previousElementSibling.textContent = selectedCard
-    ? `Total previsto — ${selectedCard.name}`
-    : "Total previsto nesta fatura";
-  $("#total-spend").textContent = money(total);
+    ? `Saldo em aberto — ${selectedCard.name}`
+    : "Saldo em aberto nesta fatura";
+  $("#total-spend").textContent = money(totalCents / 100);
   $("#purchase-count").textContent = rows.length;
   $("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
   $("#card-count").textContent = cards.length;
@@ -514,16 +542,34 @@ function renderDashboard() {
     });
   }));
   const cardTotals = summarizeCards(monthRows, cards);
-  const cardMax = Math.max(...cardTotals.map(row => row.total), 1);
-  $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => `
-    <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="Ver registros da fatura do cartão ${escapeHTML(row.card.name)}">
-      <span>${escapeHTML(row.card.name)}</span>
-      <div class="bar"><div style="width:${row.total / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
-      <span class="bar-value">${money(row.total)}</span>
-    </button>`).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
+  const amountDue = row => getInvoicePayment(row.card.id, billMonth) ? 0 : row.total;
+  const cardMax = Math.max(...cardTotals.map(amountDue), 1);
+  $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => {
+    const payment = getInvoicePayment(row.card.id, billMonth);
+    const due = amountDue(row);
+    return `
+    <div class="invoice-card-row">
+      <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="Ver registros da fatura do cartão ${escapeHTML(row.card.name)}">
+        <span>${escapeHTML(row.card.name)}</span>
+        <div class="bar"><div style="width:${due / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
+        <span class="bar-value">${money(due)}</span>
+      </button>
+      ${payment
+        ? `<div class="invoice-paid-status" data-invoice-paid-status="${escapeHTML(row.card.id)}">
+            <strong>Fatura paga</strong>
+            <small>${money(Number(payment.paidAmountCents) / 100)} · ${new Date(payment.paidAt).toLocaleDateString("pt-BR")}</small>
+          </div>`
+        : activeUser?.role === "admin" && row.total > 0
+          ? `<button type="button" class="secondary invoice-paid-action" data-mark-invoice-paid="${escapeHTML(row.card.id)}" data-invoice-month="${escapeHTML(billMonth)}" aria-label="Registrar como paga a fatura de ${escapeHTML(row.card.name)}">Fatura paga</button>`
+          : ""}
+    </div>`;
+  }).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
   $("#card-chart").querySelectorAll("[data-expense-card]").forEach(button => button.addEventListener("click", () => {
     openExpenseResults({ cardId: button.dataset.expenseCard, showAllRecords: true });
   }));
+  $("#card-chart").querySelectorAll("[data-mark-invoice-paid]").forEach(button =>
+    button.addEventListener("click", () => markInvoicePaid(button))
+  );
   const selectedOwner = expenseOwnerFilterId === null
     ? null
     : expenseOwnerFilterId === ""

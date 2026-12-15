@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { db, databaseType } from "./db.js";
+import { getMonthExpenseRows } from "./expense-dashboard.js";
 import { splitAmountEqually } from "./expense-shares.js";
 
 const app = express();
@@ -185,7 +186,29 @@ const familyStatement = async (familyId, requester) => {
         FROM budgets WHERE family_id = ?
       `, [familyId])
     : [];
-  return { users, cards, categories, expenses: expenseRows, budgets };
+  const invoicePayments = requester.role === "admin"
+    ? await db.all(`
+        SELECT payments.id, payments.card_id AS "cardId",
+               payments.invoice_month AS "invoiceMonth",
+               payments.paid_amount_cents AS "paidAmountCents",
+               payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
+               users.name AS "paidByName"
+        FROM invoice_payments payments
+        LEFT JOIN users ON users.id = payments.paid_by
+        WHERE payments.family_id = ?
+      `, [familyId])
+    : await db.all(`
+        SELECT payments.id, payments.card_id AS "cardId",
+               payments.invoice_month AS "invoiceMonth",
+               payments.paid_amount_cents AS "paidAmountCents",
+               payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
+               users.name AS "paidByName"
+        FROM invoice_payments payments
+        LEFT JOIN users ON users.id = payments.paid_by
+        WHERE payments.family_id = ?
+          AND payments.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
+      `, [familyId, requester.id]);
+  return { users, cards, categories, expenses: expenseRows, budgets, invoicePayments };
 };
 
 const hasCardAccess = async (user, cardId) => user.role === "admin" ||
@@ -636,11 +659,69 @@ app.patch("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
 });
 
 app.delete("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
-  const usage = await db.get("SELECT COUNT(*) AS count FROM expenses WHERE card_id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
-  if (usage.count > 0) return res.status(409).json({ error: "Não é possível excluir um cartão com compras vinculadas." });
+  const usage = await db.get(`
+    SELECT
+      (SELECT COUNT(*) FROM expenses WHERE card_id = ? AND family_id = ?) +
+      (SELECT COUNT(*) FROM invoice_payments WHERE card_id = ? AND family_id = ?) AS count
+  `, [req.params.id, req.user.family_id, req.params.id, req.user.family_id]);
+  if (usage.count > 0) return res.status(409).json({ error: "Não é possível excluir um cartão com compras ou pagamentos de fatura registrados." });
   const result = await db.run("DELETE FROM cards WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!result.changes) return res.status(404).json({ error: "Cartão não encontrado." });
   res.json({ ok: true });
+});
+
+app.post("/api/cards/:id/invoice-payments", requireAuth, requireAdmin, async (req, res) => {
+  const invoiceMonth = String(req.body.month || "");
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(invoiceMonth)) {
+    return res.status(400).json({ error: "Informe um mês de fatura válido." });
+  }
+  const card = await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [
+    req.params.id,
+    req.user.family_id
+  ]);
+  if (!card) return res.status(404).json({ error: "Cartão não encontrado." });
+
+  const result = await db.transaction(async tx => {
+    const expenses = await tx.all(`
+      SELECT amount, purchase_date AS date, installments,
+             amount_is_installment AS "amountIsInstallment",
+             installment_start_month AS "installmentStartMonth",
+             installment_start_number AS "installmentStartNumber"
+      FROM expenses
+      WHERE family_id = ? AND card_id = ?
+    `, [req.user.family_id, card.id]);
+    const paidAmountCents = getMonthExpenseRows(expenses, invoiceMonth)
+      .reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0);
+    if (paidAmountCents <= 0) return { state: "empty" };
+
+    const id = crypto.randomUUID();
+    const paidAt = new Date().toISOString();
+    const inserted = await tx.run(`
+      INSERT INTO invoice_payments
+        (id, family_id, card_id, invoice_month, paid_amount_cents, paid_at, paid_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (card_id, invoice_month) DO NOTHING
+    `, [id, req.user.family_id, card.id, invoiceMonth, paidAmountCents, paidAt, req.user.id]);
+    const payment = await tx.get(`
+      SELECT payments.id, payments.card_id AS "cardId",
+             payments.invoice_month AS "invoiceMonth",
+             payments.paid_amount_cents AS "paidAmountCents",
+             payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
+             users.name AS "paidByName"
+      FROM invoice_payments payments
+      LEFT JOIN users ON users.id = payments.paid_by
+      WHERE payments.card_id = ? AND payments.invoice_month = ?
+    `, [card.id, invoiceMonth]);
+    return { state: inserted.changes ? "created" : "alreadyPaid", payment };
+  });
+
+  if (result.state === "empty") {
+    return res.status(400).json({ error: "Não há compras nesta fatura para registrar como paga." });
+  }
+  if (result.state === "alreadyPaid") {
+    return res.status(409).json({ error: "Esta fatura já foi registrada como paga.", invoicePayment: result.payment });
+  }
+  res.status(201).json({ invoicePayment: result.payment });
 });
 
 const runIdempotentRequest = async (req, operation, payload, action) => {

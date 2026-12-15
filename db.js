@@ -164,6 +164,20 @@ await db.exec(`
     FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS invoice_payments (
+    id TEXT PRIMARY KEY,
+    family_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    invoice_month TEXT NOT NULL,
+    paid_amount_cents BIGINT NOT NULL CHECK (paid_amount_cents > 0),
+    paid_at TEXT NOT NULL,
+    paid_by TEXT,
+    UNIQUE (card_id, invoice_month),
+    FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+    FOREIGN KEY (card_id) REFERENCES cards(id),
+    FOREIGN KEY (paid_by) REFERENCES users(id) ON DELETE SET NULL
+  );
+
   CREATE TABLE IF NOT EXISTS user_card_access (
     user_id TEXT NOT NULL,
     card_id TEXT NOT NULL,

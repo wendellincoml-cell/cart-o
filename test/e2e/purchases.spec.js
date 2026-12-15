@@ -9,11 +9,11 @@ async function loginAsAdmin(page) {
   await expect(page.locator("#dashboard")).toHaveClass(/active/);
 }
 
-async function createExpense(page, description, ownerId = "user-ana") {
+async function createExpense(page, description, ownerId = "user-ana", purchaseDate = new Date().toISOString().slice(0, 10)) {
   await page.locator("#open-expense").click();
   await page.locator('#expense-form [name="description"]').fill(description);
   await page.locator('#expense-form [name="amount"]').fill("137.25");
-  await page.locator('#expense-form [name="date"]').fill(new Date().toISOString().slice(0, 10));
+  await page.locator('#expense-form [name="date"]').fill(purchaseDate);
   await page.locator('#expense-form [name="user"]').selectOption(ownerId);
   await page.locator('#expense-form [name="card"]').selectOption("card-nubank");
   await page.locator('#expense-form [name="installments"]').selectOption("1");
@@ -101,4 +101,25 @@ test("my purchases exports assigned items as a JPEG without manual selection", a
   const jpeg = await readFile(await download.path());
   expect(jpeg.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
   expect(jpeg.subarray(-2)).toEqual(Buffer.from([0xff, 0xd9]));
+});
+
+test("marking a card invoice paid records it and leaves future installments due", async ({ page }) => {
+  await loginAsAdmin(page);
+  const invoiceMonth = "2035-02";
+  await page.locator("#bill-month").fill(invoiceMonth);
+  await createExpense(page, `Fatura paga ${Date.now()}`, "user-voce", `${invoiceMonth}-10`);
+  await page.locator('#expense-form [name="installments"]').selectOption("2");
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+  await expect(page.locator("#total-spend")).toHaveText("R$ 68,63");
+
+  page.on("dialog", dialog => dialog.accept());
+  await page.locator('[data-mark-invoice-paid="card-nubank"]').click();
+
+  await expect(page.locator("#total-spend")).toHaveText("R$ 0,00");
+  await expect(page.locator('[data-invoice-paid-status="card-nubank"]')).toContainText("Fatura paga");
+  await expect(page.locator('[data-invoice-paid-status="card-nubank"]')).toContainText("R$ 68,63");
+
+  await page.locator("#bill-month").fill("2035-03");
+  await expect(page.locator("#total-spend")).toHaveText("R$ 68,62");
 });

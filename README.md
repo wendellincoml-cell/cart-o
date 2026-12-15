@@ -9,6 +9,7 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Usuários, cartões, categorias, compras e orçamentos persistidos em SQLite
 - Parcelamento mensal
 - Total previsto por todos os cartões ou por cartão individual no painel de visão geral
+- Registro administrativo do pagamento por cartão e mês, com valor e data; as compras permanecem no histórico e as parcelas futuras continuam nas próximas faturas
 - Os gráficos de pessoa e cartão abrem as compras correspondentes; o relatório mensal pode ser baixado em CSV
 - Administração de membros
 - CRUD de compras, cartões, usuários, categorias e orçamentos
