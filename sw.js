@@ -1,14 +1,20 @@
-const CACHE_NAME = "familia-cartoes-static-v7";
+const CACHE_NAME = "familia-cartoes-static-v8";
 const APP_SHELL = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
   "/expense-dashboard.js",
+  "/expense-filters.js",
+  "/expense-installments.js",
   "/expense-report.js",
   "/expense-shares.js",
+  "/invoice-import.js",
+  "/vendor/pdfjs/pdf.min.mjs",
+  "/vendor/pdfjs/pdf.worker.min.mjs",
   "/manifest.webmanifest",
   "/icons/icon.svg",
+  "/icons/icon-180.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/offline.html"

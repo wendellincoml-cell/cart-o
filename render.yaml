@@ -20,6 +20,12 @@ services:
         sync: false
       - key: BOOTSTRAP_FAMILY_NAME
         value: Minha Família
+      # Recuperação de senha via API HTTPS (recomendado no plano free, onde
+      # a saída SMTP é bloqueada). Remova BOOTSTRAP_ADMIN_* após o 1º acesso.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM
+        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT

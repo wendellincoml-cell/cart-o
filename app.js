@@ -134,6 +134,14 @@ function renderColorPicker(selectSelector, containerId) {
   }));
 }
 renderAvatarPicker();
+let toastTimer = null;
+function showToast(message) {
+  const toast = $("#toast");
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
 const getUser = id => users.find(user => user.id === id);
@@ -276,7 +284,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     const isShared = shares.length > 0;
     const isSharedOwner = shares.some(share => share.userId === activeUser?.id);
     const isUnassigned = expense.userId === null && !isShared;
-    const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id || isSharedOwner;
+    const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
     const selectionControl = elementId === "all-expenses"
       ? isAdmin || isUnassigned
         ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)}" />`
@@ -291,27 +299,29 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       : isUnassigned || isSharedOwner
         ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Selecionar responsável por ${escapeHTML(expense.description)}">
             ${isUnassigned ? '<option value="" selected>Sem responsável</option>' : ""}
-            <option value="${escapeHTML(activeUser.id)}">${isShared ? "Selecionar só para mim" : "Selecionar para mim"}</option>
-            <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? `Dividido para todos (${shares.length})` : "Dividir para todos"}</option>
+            <option value="${escapeHTML(activeUser.id)}">${isShared ? "Ficar só comigo" : "É minha"}</option>
+            <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? "Dividido para todos" : "Dividir para todos"}</option>
           </select>`
         : "";
     const ownerLabel = isShared
-      ? `Dividida entre ${shares.length} usuários`
+      ? isAdmin ? `Dividida entre ${shares.length} usuários` : "Dividida · sua parte"
       : user?.name || expense.userName || "Sem responsável";
     const shareDetails = isShared
-      ? getInstallmentShares(expense, installment).map(share =>
-        `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
-      ).join(" · ")
+      ? isAdmin
+        ? getInstallmentShares(expense, installment).map(share =>
+          `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
+        ).join(" · ")
+        : `Sua parte nesta parcela: ${money(getUserExpenseAmount({ expense, installment }, activeUser?.id))}`
       : "";
     return `<div class="expense-item">
       ${selectionControl}
       <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
         <small>${escapeHTML(ownerLabel)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
-        ${shareDetails ? `<small>Divisão desta parcela: ${shareDetails}</small>` : ""}
+        ${shareDetails ? `<small>${isAdmin ? "Divisão desta parcela: " : ""}${shareDetails}</small>` : ""}
         ${ownerSelect}</div>
       <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
-        ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Selecionar compra" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
+        ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Editar detalhes" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
       </div>
     </div>`;
   }).join("");
@@ -344,7 +354,7 @@ function renderExpenseContext(filters) {
   const details = [
     `Fatura: ${period}`,
     `Cartão: ${selectedCard?.name || "Todos"}`,
-    `Responsável: ${selectedOwner || "Todos"}`
+    ...(activeUser?.role === "admin" ? [`Responsável: ${selectedOwner || "Todos"}`] : [])
   ];
   if (expenseRecordsMode) details.push("Visão: todos os registros");
   const activeFilters = [];
@@ -382,8 +392,8 @@ function updateBulkDeleteControls() {
   const claimButton = $("#claim-selected-expenses");
   claimButton.disabled = selectedCount === 0;
   claimButton.textContent = selectedCount
-    ? `Selecionar para mim (${selectedCount})`
-    : "Selecionar para mim";
+    ? `Marcar como minhas (${selectedCount})`
+    : "Marcar como minhas";
 }
 
 function updateMyExpenseImageControls(rowCount) {
@@ -487,9 +497,10 @@ async function markInvoicePaid(button) {
 }
 
 function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) {
-  const showOwnPurchases = activeUser?.role !== "admin" && ownerId === activeUser?.id;
-  expenseOwnerFilterId = showOwnPurchases ? null : ownerId;
-  expenseRecordsMode = showOwnPurchases ? false : showAllRecords;
+  const isAdmin = activeUser?.role === "admin";
+  const showOwnPurchases = !isAdmin && ownerId === activeUser?.id;
+  expenseOwnerFilterId = isAdmin && !showOwnPurchases ? ownerId : null;
+  expenseRecordsMode = isAdmin && !showOwnPurchases ? showAllRecords : false;
   if (cardId !== undefined) {
     dashboardCardId = cardId;
     $("#dashboard-card").value = cardId;
@@ -501,8 +512,17 @@ function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) 
 }
 
 function renderDashboard() {
+  const isAdmin = activeUser?.role === "admin";
   const monthRows = getMonthExpenseRows(expenses, billMonth);
   const rows = getDashboardRows(expenses, billMonth, dashboardCardId);
+  // Membro só enxerga os próprios valores: totais, resumo e CSV usam apenas
+  // as linhas dele (próprias + parte dele nas divididas), nunca as sem
+  // responsável nem as de outros membros.
+  const ownRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+  const ownMonthRows = monthRows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+  const reportRows = isAdmin ? rows : ownRows;
+  const effectiveOwnerFilterId = isAdmin ? expenseOwnerFilterId : null;
+  const effectiveRecordsMode = isAdmin && expenseRecordsMode;
   $("#expense-filter-owner").value = expenseOwnerFilterId ?? "__all__";
   const filters = {
     name: $("#expense-filter-name").value,
@@ -511,30 +531,66 @@ function renderDashboard() {
     fromDate: $("#expense-filter-from").value,
     toDate: $("#expense-filter-to").value
   };
-  const selectionRows = activeUser?.role === "admin" || expenseRecordsMode
+  const selectionRows = isAdmin
     ? rows
     : rows.filter(row => row.expense.userId === null && !row.expense.shares?.length);
-  const ownerFilteredRows = expenseOwnerFilterId === null
+  const ownerFilteredRows = effectiveOwnerFilterId === null
     ? selectionRows
-    : expenseOwnerFilterId === ""
+    : effectiveOwnerFilterId === ""
       ? selectionRows.filter(row => row.expense.userId === null && !row.expense.shares?.length)
       : selectionRows.filter(row => row.expense.shares?.length
-        ? row.expense.shares.some(share => share.userId === expenseOwnerFilterId)
-        : row.expense.userId === expenseOwnerFilterId);
+        ? row.expense.shares.some(share => share.userId === effectiveOwnerFilterId)
+        : row.expense.userId === effectiveOwnerFilterId);
   const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
-  const myExpenseRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+  const myExpenseRows = ownRows;
   renderExpenseContext(filters);
-  const totalCents = rows.reduce((sum, row) =>
-    sum + (getInvoicePayment(row.expense.cardId, billMonth) ? 0 : Math.round(row.installment.amount * 100)), 0);
+  const totalCents = isAdmin
+    ? rows.reduce((sum, row) =>
+      sum + (getInvoicePayment(row.expense.cardId, billMonth) ? 0 : Math.round(row.installment.amount * 100)), 0)
+    : ownRows.reduce((sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100), 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
-  $("#total-spend").previousElementSibling.textContent = selectedCard
-    ? `Saldo em aberto — ${selectedCard.name}`
-    : "Saldo em aberto nesta fatura";
+  $("#total-spend").previousElementSibling.textContent = isAdmin
+    ? selectedCard ? `Saldo em aberto — ${selectedCard.name}` : "Saldo em aberto nesta fatura"
+    : selectedCard ? `Você deve neste mês — ${selectedCard.name}` : "Você deve neste mês";
   $("#total-spend").textContent = money(totalCents / 100);
-  $("#purchase-count").textContent = rows.length;
-  $("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
+  $("#purchase-count").previousElementSibling.textContent = isAdmin ? "Compras na fatura" : "Suas compras na fatura";
+  $("#purchase-count").textContent = reportRows.length;
+  $("#installment-count").textContent = `${reportRows.filter(row => row.installment.count > 1).length} compras parceladas`;
+  $("#card-count").previousElementSibling.textContent = isAdmin ? "Cartões cadastrados" : "Cartões liberados";
+  $("#card-count").nextElementSibling.textContent = isAdmin ? "Em uso pela família" : "Com acesso para você";
   $("#card-count").textContent = cards.length;
-  const chartTotals = summarizeOwners(rows, users);
+  $("#user-chart-panel").hidden = !isAdmin;
+  $("#card-chart-title").textContent = isAdmin ? "Saldo em aberto por cartão" : "Quanto você deve por cartão";
+  $("#report-owners-title").textContent = isAdmin ? "Por pessoa" : "Você";
+  $("#report-cards-title").textContent = isAdmin ? "Por cartão" : "Quanto você deve por cartão";
+  $("#total-spend").nextElementSibling.textContent = isAdmin
+    ? "Inclui parcelas deste mês"
+    : "Somando suas compras e sua parte nas divididas";
+  // Chamada para o membro: cartão não liberado ou compras aguardando dono.
+  const callout = $("#member-callout");
+  const unassignedCount = isAdmin ? 0
+    : rows.filter(row => row.expense.userId === null && !row.expense.shares?.length).length;
+  if (!isAdmin && cards.length === 0) {
+    callout.hidden = false;
+    $("#member-callout-title").textContent = "Você ainda não tem cartão liberado";
+    $("#member-callout-text").textContent = "Peça ao administrador para liberar um cartão para você. Depois disso, suas compras aparecem aqui.";
+    $("#member-callout-action").hidden = true;
+  } else if (!isAdmin && unassignedCount > 0) {
+    callout.hidden = false;
+    $("#member-callout-title").textContent = unassignedCount === 1
+      ? "1 compra aguardando você identificar"
+      : `${unassignedCount} compras aguardando você identificar`;
+    $("#member-callout-text").textContent = "São compras da fatura ainda sem dono. Marque as que são suas para entrarem no seu total.";
+    const action = $("#member-callout-action");
+    action.hidden = false;
+    action.textContent = "Identificar agora";
+  } else {
+    callout.hidden = true;
+  }
+  const selectionHelp = $("#selection-help");
+  selectionHelp.hidden = isAdmin;
+  selectionHelp.textContent = "Marque as compras que são suas e toque em “Marcar como minhas”. Elas passam a entrar no seu total do mês.";
+  const chartTotals = isAdmin ? summarizeOwners(rows, users) : [];
   const max = Math.max(...chartTotals.map(row => row.total), 1);
   $("#user-chart").innerHTML = chartTotals.length ? chartTotals.map(row => `
     <button type="button" class="bar-row chart-link" data-expense-user="${escapeHTML(row.user.id)}" aria-label="Ver compras de ${escapeHTML(row.user.name)}">
@@ -548,15 +604,15 @@ function renderDashboard() {
       showAllRecords: button.dataset.expenseUser !== ""
     });
   }));
-  const cardTotals = summarizeCards(monthRows, cards);
-  const amountDue = row => getInvoicePayment(row.card.id, billMonth) ? 0 : row.total;
+  const cardTotals = summarizeCards(isAdmin ? monthRows : ownMonthRows, cards);
+  const amountDue = row => isAdmin && getInvoicePayment(row.card.id, billMonth) ? 0 : row.total;
   const cardMax = Math.max(...cardTotals.map(amountDue), 1);
   $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => {
     const payment = getInvoicePayment(row.card.id, billMonth);
     const due = amountDue(row);
     return `
     <div class="invoice-card-row">
-      <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="Ver registros da fatura do cartão ${escapeHTML(row.card.name)}">
+      <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="${isAdmin ? `Ver registros da fatura do cartão ${escapeHTML(row.card.name)}` : `Ver compras sem responsável do cartão ${escapeHTML(row.card.name)}`}">
         <span>${escapeHTML(row.card.name)}</span>
         <div class="bar"><div style="width:${due / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
         <span class="bar-value">${money(due)}</span>
@@ -577,37 +633,41 @@ function renderDashboard() {
   $("#card-chart").querySelectorAll("[data-mark-invoice-paid]").forEach(button =>
     button.addEventListener("click", () => markInvoicePaid(button))
   );
-  const selectedOwner = expenseOwnerFilterId === null
+  const selectedOwner = effectiveOwnerFilterId === null
     ? null
-    : expenseOwnerFilterId === ""
+    : effectiveOwnerFilterId === ""
       ? "Sem responsável"
-      : getUser(expenseOwnerFilterId)?.name || "Membro";
+      : getUser(effectiveOwnerFilterId)?.name || "Membro";
   $("#selection-expense-title").textContent = selectedOwner
     ? `Compras de ${selectedOwner}`
-    : expenseRecordsMode
+    : effectiveRecordsMode
       ? "Registros da fatura"
-      : "Compras e parcelas";
-  $("#clear-expense-owner-filter").hidden = !selectedOwner && !expenseRecordsMode;
+      : isAdmin ? "Compras e parcelas" : "Compras sem responsável";
+  $("#clear-expense-owner-filter").hidden = !selectedOwner && !effectiveRecordsMode;
   $("#clear-expense-owner-filter").textContent = selectedOwner ? "Limpar filtro" : "Voltar à seleção";
-  const monthlyReport = buildMonthlyReport(rows, users, cards);
+  const monthlyReport = buildMonthlyReport(reportRows, users, cards);
   $("#monthly-report-owners").innerHTML = monthlyReport.owners.length
     ? monthlyReport.owners.map(row => `<tr><td>${escapeHTML(row.user.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
-    : '<tr><td colspan="3" class="empty">Nenhuma compra nesta fatura.</td></tr>';
+    : `<tr><td colspan="3" class="empty">${isAdmin ? "Nenhuma compra nesta fatura." : "Você ainda não tem compras nesta fatura. Marque as suas em Compras ou lance uma nova."}</td></tr>`;
   $("#monthly-report-cards").innerHTML = monthlyReport.cards.length
     ? monthlyReport.cards.map(row => `<tr><td>${escapeHTML(row.card.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
     : '<tr><td colspan="3" class="empty">Nenhum cartão cadastrado.</td></tr>';
-  $("#download-monthly-report").disabled = rows.length === 0;
+  $("#download-monthly-report").disabled = reportRows.length === 0;
   renderExpenseList(
     "all-expenses",
     visibleExpenseRows.slice().reverse(),
     visibleExpenseRows.length !== ownerFilteredRows.length,
-    "Nenhuma compra nesta fatura"
+    isAdmin
+      ? "Nenhuma compra nesta fatura"
+      : "Nenhuma compra aguardando identificação nesta fatura. Quando a fatura for importada, as compras sem dono aparecem aqui para você marcar as suas."
   );
   renderExpenseList(
     "my-expenses-list",
     myExpenseRows.slice().reverse(),
     false,
-    "Você ainda não tem compras nesta fatura."
+    isAdmin
+      ? "Você ainda não tem compras nesta fatura."
+      : "Você ainda não tem compras nesta fatura. Marque as suas na aba “Para identificar” ou toque em “Nova compra”."
   );
 }
 
@@ -639,6 +699,13 @@ $("#clear-expense-owner-filter").addEventListener("click", () => {
   renderDashboard();
 });
 
+$("#member-callout-action").addEventListener("click", () => openExpenseResults({}));
+$("#open-how-to").addEventListener("click", () => {
+  const isAdmin = activeUser?.role === "admin";
+  $("#how-to-member").hidden = isAdmin;
+  $("#how-to-admin").hidden = !isAdmin;
+  open("#how-to-modal");
+});
 $("#select-all-expenses").addEventListener("change", event => {
   $("#all-expenses").querySelectorAll("[data-expense-select]").forEach(checkbox => {
     checkbox.checked = event.currentTarget.checked;
@@ -657,6 +724,7 @@ $("#claim-selected-expenses").addEventListener("click", async () => {
       body: JSON.stringify({ ids })
     });
     await refreshSession();
+    showToast(ids.length === 1 ? "Compra marcada como sua." : `${ids.length} compras marcadas como suas.`);
   } catch (error) {
     alert(error.message);
     updateBulkDeleteControls();
@@ -739,6 +807,9 @@ function render() {
   $("#open-budget").hidden = !isAdmin;
   document.querySelector('[data-page="users"]').hidden = !isAdmin;
   document.querySelector('[data-page="cards"]').hidden = false;
+  $("#management-grid").hidden = !isAdmin;
+  document.querySelector('[data-expense-subpage="selection"]').textContent =
+    isAdmin ? "Seleção de compras" : "Para identificar";
   renderOptions();
   renderDashboard();
   renderCards();
@@ -780,7 +851,6 @@ onSubmit("#signup-form", async event => {
         name: form.get("name"),
         email: form.get("email"),
         password: form.get("password"),
-        familyName: form.get("familyName"),
         inviteCode: form.get("inviteCode")
       })
     });
@@ -844,7 +914,8 @@ document.querySelectorAll("[data-expense-subpage]").forEach(button => button.add
   $("#expense-selection").classList.toggle("active", expenseSubpage === "selection");
   $("#my-expenses").classList.toggle("active", expenseSubpage === "mine");
   if ($("#expenses").classList.contains("active")) {
-    $("#page-title").textContent = expenseSubpage === "mine" ? "Minhas compras" : "Seleção de compras";
+    $("#page-title").textContent = expenseSubpage === "mine" ? "Minhas compras"
+      : activeUser?.role === "admin" ? "Seleção de compras" : "Para identificar";
   }
 }));
 
@@ -857,7 +928,8 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
   $("#toggle-dashboard-filters").setAttribute("aria-label", "Abrir filtros de fatura e cartão");
   const titles = {
     dashboard: "Visão geral",
-    expenses: expenseSubpage === "mine" ? "Minhas compras" : "Seleção de compras",
+    expenses: expenseSubpage === "mine" ? "Minhas compras"
+      : activeUser?.role === "admin" ? "Seleção de compras" : "Para identificar",
     cards: "Cartões",
     users: "Usuários",
     invoice: "Importar fatura"
@@ -884,7 +956,10 @@ $("#dashboard-card").addEventListener("change", event => {
   renderDashboard();
 });
 $("#download-monthly-report").addEventListener("click", () => {
-  const rows = getDashboardRows(expenses, billMonth, dashboardCardId);
+  const allRows = getDashboardRows(expenses, billMonth, dashboardCardId);
+  const rows = activeUser?.role === "admin"
+    ? allRows
+    : allRows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
   const report = buildMonthlyReport(rows, users, cards);
   const blob = new Blob([buildMonthlyReportCsv(report, billMonth)], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
@@ -986,6 +1061,9 @@ function openExpenseCreate() {
   $("#expense-amount-label").firstChild.textContent = "Valor total da compra";
   $("#expense-installment-hint").textContent = "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
   $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
+  const userHint = $("#expense-user-hint");
+  userHint.hidden = activeUser?.role === "admin";
+  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte o valor entre quem tem acesso a este cartão.";
   open("#expense-modal");
 }
 function openExpenseEdit(id) {
@@ -1008,6 +1086,9 @@ function openExpenseEdit(id) {
     : "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
   $("#expense-modal-title").textContent = "Editar compra";
   $("#expense-submit").textContent = "Salvar alterações";
+  const userHint = $("#expense-user-hint");
+  userHint.hidden = activeUser?.role === "admin";
+  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte o valor entre quem tem acesso a este cartão.";
   open("#expense-modal");
 }
 async function deleteExpense(id) {
@@ -1034,6 +1115,9 @@ async function updateExpenseOwner(select) {
     });
     saved = true;
     await refreshSession();
+    showToast(splitAmongCardMembers
+      ? "Compra dividida entre quem tem acesso ao cartão."
+      : userId ? "Compra marcada como sua." : "Compra sem responsável.");
   } catch (error) {
     if (!saved && select.isConnected) select.value = isCurrentlyShared ? "__split__" : previousUserId || "";
     alert(saved ? `A compra foi salva, mas a lista não pôde ser atualizada: ${error.message}` : error.message);
@@ -1136,24 +1220,28 @@ function renderUserCardAccess(selectedCardIds = []) {
     : '<small>Nenhum cartão cadastrado.</small>';
   $("#user-card-access").hidden = $("#user-form [name=role]").value === "admin";
 }
+function setUserEditFieldsVisible(visible) {
+  $("#user-edit-fields").hidden = !visible;
+  document.querySelectorAll("#user-edit-fields input, #user-edit-fields select, #user-edit-fields button")
+    .forEach(field => { field.disabled = !visible; });
+  $("#user-submit").hidden = !visible;
+}
 function openUserCreate() {
   $("#user-form").reset();
   $("#user-form [name=id]").value = "";
-  $("#user-form [name=email]").disabled = false;
-  setAvatarSelection("person");
-  renderUserCardAccess();
   $("#invite-section").hidden = false;
   $("#invite-result").value = "";
   $("#invite-code").textContent = "";
-  $("#user-modal-title").textContent = "Novo membro";
-  $("#user-submit").textContent = "Adicionar membro";
-  renderColorPicker("#user-form [name=color]", "#user-color-picker");
+  $("#invite-help").textContent = "Gere um convite vinculado à sua família. A pessoa cria a própria conta e senha pelo link; depois você libera os cartões dela em \u201cEditar membro\u201d.";
+  $("#user-modal-title").textContent = "Convidar membro";
+  setUserEditFieldsVisible(false);
   open("#user-modal");
 }
 function openUserEdit(id) {
   const user = users.find(item => item.id === id);
   if (!user) return;
   $("#invite-section").hidden = true;
+  setUserEditFieldsVisible(true);
   $("#user-form [name=id]").value = user.id;
   $("#user-form [name=name]").value = user.name;
   $("#user-form [name=email]").value = user.email;
@@ -1217,6 +1305,7 @@ onSubmit("#expense-form", async event => {
     $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
     $("#expense-modal").close();
     await refreshSession();
+    showToast(id ? "Compra salva." : "Compra lançada.");
   } catch (error) { alert(error.message); }
 });
 
@@ -1247,15 +1336,14 @@ onSubmit("#user-form", async event => {
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
   const id = form.get("id");
+  if (!id) return; // novo membro entra somente pelo convite
   try {
-    await api(id ? `/api/users/${encodeURIComponent(id)}` : "/api/users", {
-      method: id ? "PATCH" : "POST",
+    await api(`/api/users/${encodeURIComponent(id)}`, {
+      method: "PATCH",
       body: JSON.stringify({
         name: form.get("name"),
-        email: form.get("email") || undefined,
         color: form.get("color"),
         avatar: form.get("avatar"),
-        password: "demo123",
         role: form.get("role"),
         cardIds: form.get("role") === "admin"
           ? []
@@ -1333,9 +1421,17 @@ $("#invoice-file").addEventListener("change", async event => {
   $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
     if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text(), billMonth);
-    else if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-      const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    else {
+      const pdfjsLib = await import("/vendor/pdfjs/pdf.min.mjs");
+      pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+      const loadingTask = pdfjsLib.getDocument({
+        data: await file.arrayBuffer(),
+        cMapUrl: "/vendor/pdfjs/cmaps/",
+        cMapPacked: true,
+        standardFontDataUrl: "/vendor/pdfjs/standard_fonts/",
+        wasmUrl: "/vendor/pdfjs/wasm/"
+      });
+      const pdf = await loadingTask.promise;
       const lines = [];
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
         const page = await pdf.getPage(pageNumber);
@@ -1349,7 +1445,8 @@ $("#invoice-file").addEventListener("change", async event => {
         if (line) lines.push(line);
       }
       importedRows = parsePdfLines(lines, billMonth);
-    } else throw new Error("Leitor de PDF indisponível.");
+      await loadingTask.destroy();
+    }
     $("#file-name").textContent = file.name;
     renderImportedRows();
   } catch (error) {
@@ -1399,6 +1496,9 @@ $("#import-selected").addEventListener("click", async () => {
       ? `<div class="empty">${result.imported ? `${result.imported} novas compras foram registradas. ` : ""}${result.alreadyTracked} parcelas já estão registradas e continuam na sequência existente.</div>`
       : '<div class="empty">Importação concluída.</div>';
     await refreshSession();
+    showToast(result.imported
+      ? "Fatura importada. Agora marque as suas compras em Compras."
+      : "Nenhuma compra nova para importar.");
   } catch (error) {
     alert(error.message);
   } finally {
@@ -1416,7 +1516,6 @@ $("#bill-month").value = billMonth;
 const inviteCode = new URLSearchParams(window.location.search).get("invite");
 if (inviteCode) {
   $("#signup-modal").querySelector('[name=inviteCode]').value = inviteCode;
-  $("#family-name-field").hidden = true;
   open("#signup-modal");
 }
 

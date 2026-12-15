@@ -64,3 +64,25 @@ test("monthly CSV escapes text and formats Brazilian decimal values", () => {
   assert.match(csv, /"2026-02";"Pessoa";"Ana ""A""";"1";"50,00"/);
   assert.match(csv, /"2026-02";"Cartão";"Cartão dois";"1";"25,50"/);
 });
+
+test("member report from sanitized rows totals only the member share", () => {
+  const memberExpenses = [
+    {
+      id: "own", description: "Minha compra", date: "2026-02-03", amount: 80,
+      installments: 1, userId: "user-ana", userName: "Ana", cardId: "card-one", shares: []
+    },
+    {
+      // Como o servidor entrega a dividida ao membro: valor = parte dele.
+      id: "shared", description: "Dividida", date: "2026-02-04", amount: 50,
+      installments: 1, userId: null, userName: null, cardId: "card-one",
+      shares: [{ userId: "user-ana", userName: "Ana", amount: 50 }]
+    }
+  ];
+  const report = buildMonthlyReport(getDashboardRows(memberExpenses, "2026-02"), users, cards);
+  assert.deepEqual(report.owners.map(row => [row.user.name, row.count, row.total]),
+    [['Ana "A"', 2, 130]]);
+  assert.deepEqual(report.cards.map(row => [row.card.name, row.count, row.total]), [
+    ["Cartão um", 2, 130],
+    ["Cartão dois", 0, 0]
+  ]);
+});

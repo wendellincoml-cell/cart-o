@@ -332,7 +332,7 @@ if (Number(familyCount?.count || 0) === 0 && process.env.BOOTSTRAP_ADMIN_EMAIL &
     "user-admin",
     process.env.BOOTSTRAP_ADMIN_NAME || "Administrador",
     process.env.BOOTSTRAP_ADMIN_EMAIL.trim().toLowerCase(),
-    bcrypt.hashSync(process.env.BOOTSTRAP_ADMIN_PASSWORD, 12),
+    await bcrypt.hash(process.env.BOOTSTRAP_ADMIN_PASSWORD, 12),
     now
   ]);
   await db.run("INSERT INTO categories (id, family_id, name, color, created_at) VALUES (?, 'family-primary', ?, ?, ?)", [
@@ -343,10 +343,13 @@ if (Number(familyCount?.count || 0) === 0 && process.env.BOOTSTRAP_ADMIN_EMAIL &
   ]);
 }
 
-if (Number(familyCount?.count || 0) === 0 && process.env.SEED_DEMO_DATA === "true") {
+if (Number(familyCount?.count || 0) === 0 && process.env.SEED_DEMO_DATA === "true" && process.env.NODE_ENV !== "production") {
   const now = new Date().toISOString();
   await db.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", ["family-demo", "Família", now]);
-  const passwordHash = bcrypt.hashSync("demo123", 12);
+  if (!process.env.SEED_DEMO_PASSWORD) {
+    throw new Error("Defina SEED_DEMO_PASSWORD para ativar os dados demonstrativos locais.");
+  }
+  const passwordHash = await bcrypt.hash(process.env.SEED_DEMO_PASSWORD, 12);
   const users = [
     ["user-voce", "Você", "voce@familia.com", "#7059d8", "woman", "admin"],
     ["user-ana", "Ana", "ana@familia.com", "#ee7c55", "girl", "member"],
