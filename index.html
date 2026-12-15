@@ -48,6 +48,9 @@
     .install-app { padding:9px 12px; }
     .import-card-picker { display:flex; flex-direction:column; gap:8px; max-width:280px; margin:18px auto 0; color:var(--ink); font-size:12px; font-weight:700; text-align:left; }
     .import-card-picker select { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:#fff; font:inherit; }
+    .import-total, .expenses-total { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:13px 0 2px; font-size:13px; font-weight:750; }
+    .import-total { margin-top:8px; border-top:1px solid var(--line); }
+    .expenses-total { margin-bottom:8px; border-bottom:1px solid var(--line); }
     .loading-overlay { position:fixed; inset:0; z-index:20; display:grid; place-items:center; padding:20px; background:rgba(37,38,43,.55); }
     .loading-card { display:grid; justify-items:center; gap:12px; min-width:230px; padding:26px; border-radius:14px; background:#fff; box-shadow:0 12px 40px rgba(0,0,0,.2); font-weight:700; }
     .loading-spinner { width:34px; height:34px; border:4px solid var(--line); border-top-color:var(--purple); border-radius:50%; animation:spin .8s linear infinite; }
@@ -149,7 +152,7 @@
         </div>
       </section>
 
-      <section id="expenses" class="page"><div class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras e parcelas</h3></div><div class="bulk-expense-actions"><label><input id="select-all-expenses" type="checkbox" /> Selecionar todas</label><button id="claim-selected-expenses" class="secondary" disabled>Selecionar para mim</button><button id="delete-selected-expenses" class="secondary bulk-delete-button" disabled>Excluir selecionadas</button></div></div><div id="all-expenses" class="expense-list"></div></div></section>
+      <section id="expenses" class="page"><div class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Compras e parcelas</h3></div><div class="bulk-expense-actions"><label><input id="select-all-expenses" type="checkbox" /> Selecionar todas</label><button id="claim-selected-expenses" class="secondary" disabled>Selecionar para mim</button><button id="delete-selected-expenses" class="secondary bulk-delete-button" disabled>Excluir selecionadas</button></div></div><div class="expenses-total"><span>Total nesta fatura</span><strong id="expenses-total">R$ 0,00</strong></div><div id="all-expenses" class="expense-list"></div></div></section>
       <section id="cards" class="page"><div class="section-head"><div><p class="eyebrow">MEIOS DE PAGAMENTO</p><h3>Cartões</h3></div><button class="secondary" id="open-card">＋ Adicionar cartão</button></div><div id="card-grid" class="card-grid"></div><div class="management-grid"><article class="panel"><div class="panel-head"><div><p class="eyebrow">ORGANIZAÇÃO</p><h3>Categorias</h3></div><button class="secondary" id="open-category">＋ Categoria</button></div><div id="category-grid"></div></article><article class="panel"><div class="panel-head"><div><p class="eyebrow">PLANEJAMENTO</p><h3>Orçamentos</h3></div><button class="secondary" id="open-budget">＋ Orçamento</button></div><div id="budget-grid"></div></article></div></section>
       <section id="users" class="page"><div class="section-head"><div><p class="eyebrow">ACESSO DA FAMÍLIA</p><h3>Membros e logins</h3></div><button class="secondary" id="open-user">＋ Adicionar membro</button></div><div id="user-grid" class="user-grid"></div></section>
       <section id="invoice" class="page">
