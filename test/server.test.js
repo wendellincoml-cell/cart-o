@@ -1,6 +1,7 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import bcrypt from "bcryptjs";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -8,6 +9,10 @@ import { getMonthExpenseRows } from "../expense-dashboard.js";
 
 process.env.DB_PATH = path.join(os.tmpdir(), `cart-o-test-${process.pid}.db`);
 process.env.SEED_DEMO_DATA = "true";
+process.env.TRUST_PROXY = "true";
+const demoPassword = "senha-demo-dos-testes";
+process.env.SEED_DEMO_PASSWORD = demoPassword;
+const sha256 = value => createHash("sha256").update(value).digest("hex");
 const { app } = await import("../server.js");
 const { db } = await import("../db.js");
 
@@ -30,6 +35,32 @@ after(async () => {
   fs.rmSync(process.env.DB_PATH, { force: true });
 });
 
+// Contas "standalone" não nascem mais pelo cadastro público; para testar o
+// vínculo de contas antigas, a família individual é semeada direto no banco.
+const createStandaloneAccount = async ({ name, email, password }) => {
+  const familyId = randomUUID();
+  const userId = randomUUID();
+  const now = new Date().toISOString();
+  await db.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", [
+    familyId, `${name} e família`, now
+  ]);
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, ?, ?, ?, ?, 'admin', '#7059d8', 'person', ?)
+  `, [userId, familyId, name, email, await bcrypt.hash(password, 12), now]);
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password })
+  });
+  assert.equal(login.status, 200);
+  return {
+    userId,
+    familyId,
+    cookie: login.headers.get("set-cookie").split(";")[0]
+  };
+};
+
 test("unauthenticated session is rejected", async () => {
   const response = await fetch(`${baseUrl}/api/session`);
   assert.equal(response.status, 401);
@@ -39,11 +70,15 @@ test("demo login creates a secure session", async () => {
   const response = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "voce@familia.com", password: "demo123" })
+    body: JSON.stringify({ email: "voce@familia.com", password: demoPassword })
   });
   assert.equal(response.status, 200);
   cookie = response.headers.get("set-cookie").split(";")[0];
   const body = await response.json();
+  const sessionToken = cookie.split("=")[1];
+  assert.ok(sessionToken.length >= 40);
+  assert.equal(await db.get("SELECT id FROM sessions WHERE id = ?", [sessionToken]), undefined);
+  assert.ok(await db.get("SELECT id FROM sessions WHERE id = ?", [sha256(sessionToken)]));
   assert.equal(body.user.email, "voce@familia.com");
   assert.equal(body.user.avatar, "woman");
   assert.ok(body.users.length >= 3);
@@ -54,7 +89,7 @@ test("members start without card access and administrators can grant access", as
   const login = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "ana@familia.com", password: "demo123" })
+    body: JSON.stringify({ email: "ana@familia.com", password: demoPassword })
   });
   assert.equal(login.status, 200);
   memberCookie = login.headers.get("set-cookie").split(";")[0];
@@ -179,21 +214,47 @@ test("administrator can register a card invoice payment without changing future 
   assert.equal(deleteCard.status, 409);
 });
 
-test("administrator can create a member with access to multiple cards", async () => {
+test("direct member creation is refused and invited member can receive card access", async () => {
   const email = `member-cards-${process.pid}@familia.com`;
-  const created = await fetch(`${baseUrl}/api/users`, {
+  // Sem senha, com senha qualquer ou com a antiga senha padrão: recusado.
+  for (const payload of [
+    { name: "Membro Direto", email, role: "member" },
+    { name: "Membro Direto", email, role: "member", password: "senha-escolhida-pelo-admin" }
+  ]) {
+    const refused = await fetch(`${baseUrl}/api/users`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify(payload)
+    });
+    assert.equal(refused.status, 410);
+  }
+  assert.equal(await db.get("SELECT id FROM users WHERE email = ?", [email]), undefined);
+
+  // O caminho válido é o convite: a pessoa define a própria senha.
+  const invitation = await fetch(`${baseUrl}/api/invitations`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "member" })
+  }).then(response => response.json());
+  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name: "Membro com cartões",
       email,
       password: "senha-segura",
-      role: "member",
-      cardIds: ["card-nubank", "card-mercado"]
+      inviteCode: invitation.code
     })
   });
-  assert.equal(created.status, 201);
-  const user = await created.json();
+  assert.equal(signup.status, 201);
+  const { user } = await signup.json();
+
+  const grant = await fetch(`${baseUrl}/api/users/${user.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-nubank", "card-mercado"] })
+  });
+  assert.equal(grant.status, 200);
 
   const login = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
@@ -604,44 +665,80 @@ test("password reset flow rejects short passwords", async () => {
   assert.equal(response.status, 400);
 });
 
-test("password reset flow accepts a valid temporary token", async () => {
+test("password reset revokes sessions and every reset token", async () => {
+  // Sessão aberta antes da troca precisa cair.
+  const loginBefore = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "ana@familia.com", password: demoPassword })
+  });
+  assert.equal(loginBefore.status, 200);
+  const cookieBeforeReset = loginBefore.headers.get("set-cookie").split(";")[0];
+
   const token = `test-reset-${process.pid}`;
-  await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [token]);
-  await db.run("INSERT OR REPLACE INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)", [
-    token,
-    "user-ana",
-    new Date(Date.now() + 60 * 60 * 1000).toISOString()
-  ]);
+  const secondToken = `test-reset-second-${process.pid}`;
+  await db.run("DELETE FROM password_reset_tokens WHERE user_id = 'user-ana'");
+  for (const value of [token, secondToken]) {
+    await db.run("INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)", [
+      sha256(value),
+      "user-ana",
+      new Date(Date.now() + 60 * 60 * 1000).toISOString()
+    ]);
+  }
+  // O token em texto puro não existe no banco.
+  assert.equal(
+    await db.get("SELECT token FROM password_reset_tokens WHERE token = ?", [token]),
+    undefined
+  );
+
   const response = await fetch(`${baseUrl}/api/auth/reset-password`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token, password: "nova-senha-segura" })
   });
   assert.equal(response.status, 200);
+
+  const revokedSession = await fetch(`${baseUrl}/api/session`, {
+    headers: { Cookie: cookieBeforeReset }
+  });
+  assert.equal(revokedSession.status, 401);
+  assert.deepEqual(
+    await db.all("SELECT token FROM password_reset_tokens WHERE user_id = 'user-ana'"),
+    []
+  );
+  const secondUse = await fetch(`${baseUrl}/api/auth/reset-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: secondToken, password: "outra-senha-segura" })
+  });
+  assert.equal(secondUse.status, 400);
+
   const login = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email: "ana@familia.com", password: "nova-senha-segura" })
   });
   assert.equal(login.status, 200);
+  memberCookie = login.headers.get("set-cookie").split(";")[0];
 });
 
-test("account signup creates a new family and an administrator", async () => {
+test("signup without an invitation is refused and creates nothing", async () => {
+  const email = `novo-${process.pid}@familia.com`;
+  const familiesBefore = Number((await db.get("SELECT COUNT(*) AS count FROM families")).count);
   const response = await fetch(`${baseUrl}/api/auth/signup`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name: "Novo Usuário",
-      email: `novo-${process.pid}@familia.com`,
+      email,
       password: "senha-segura",
       familyName: "Família Nova",
       avatar: "panda"
     })
   });
-  assert.equal(response.status, 201);
-  const body = await response.json();
-  assert.equal(body.user.role, "admin");
-  assert.equal(body.user.avatar, "panda");
+  assert.equal(response.status, 403);
+  assert.equal(await db.get("SELECT id FROM users WHERE email = ?", [email]), undefined);
+  assert.equal(Number((await db.get("SELECT COUNT(*) AS count FROM families")).count), familiesBefore);
 });
 
 test("administrator invitation links a member to the family", async () => {
@@ -652,6 +749,12 @@ test("administrator invitation links a member to the family", async () => {
   });
   assert.equal(invitation.status, 201);
   const invite = await invitation.json();
+  assert.ok(invite.code.length >= 22);
+  assert.equal(
+    await db.get("SELECT code FROM family_invitations WHERE code = ?", [invite.code]),
+    undefined
+  );
+  assert.ok(await db.get("SELECT code FROM family_invitations WHERE code = ?", [sha256(invite.code)]));
 
   const response = await fetch(`${baseUrl}/api/auth/signup`, {
     method: "POST",
@@ -673,19 +776,14 @@ test("administrator invitation links a member to the family", async () => {
 });
 
 test("a standalone account can link by code and transfer its family data", async () => {
-  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: "Conta Vinculada",
-      email: `vinculada-${process.pid}@familia.com`,
-      password: "senha-segura"
-    })
+  const standalone = await createStandaloneAccount({
+    name: "Conta Vinculada",
+    email: `vinculada-${process.pid}@familia.com`,
+    password: "senha-segura"
   });
-  assert.equal(signup.status, 201);
-  const signupBody = await signup.json();
-  const accountCookie = signup.headers.get("set-cookie").split(";")[0];
-  const sourceFamilyId = (await db.get("SELECT family_id FROM users WHERE id = ?", [signupBody.user.id])).family_id;
+  const signupBody = { user: { id: standalone.userId } };
+  const accountCookie = standalone.cookie;
+  const sourceFamilyId = standalone.familyId;
 
   await db.run("INSERT INTO cards (id, family_id, name, digits, created_at) VALUES (?, ?, ?, ?, ?)", [
     `card-link-${process.pid}`, sourceFamilyId, "Cartão pessoal", "1234", new Date().toISOString()
@@ -757,16 +855,12 @@ test("profile linking applies the administrator role selected for the code", asy
     body: JSON.stringify({ role: "admin" })
   });
   const invitation = await invitationResponse.json();
-  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: "Admin Vinculado",
-      email: `admin-vinculado-${process.pid}@familia.com`,
-      password: "senha-segura"
-    })
+  const standalone = await createStandaloneAccount({
+    name: "Admin Vinculado",
+    email: `admin-vinculado-${process.pid}@familia.com`,
+    password: "senha-segura"
   });
-  const accountCookie = signup.headers.get("set-cookie").split(";")[0];
+  const accountCookie = standalone.cookie;
   const response = await fetch(`${baseUrl}/api/profile/link-invitation`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: accountCookie },
@@ -791,7 +885,7 @@ test("an account already in a family cannot claim another invitation", async () 
     body: JSON.stringify({ code: invitation.code })
   });
   assert.equal(response.status, 409);
-  const storedInvitation = await db.get("SELECT used_by FROM family_invitations WHERE code = ?", [invitation.code]);
+  const storedInvitation = await db.get("SELECT used_by FROM family_invitations WHERE code = ?", [sha256(invitation.code)]);
   assert.equal(storedInvitation.used_by, null);
 });
 
@@ -813,4 +907,173 @@ test("a member can update their own profile", async () => {
     body: JSON.stringify({ name: "Ana", avatar: "fox", color: "red" })
   });
   assert.equal(invalidColor.status, 400);
+});
+
+test("only allowlisted frontend files are served publicly", async () => {
+  const blocked = [
+    "/server.js",
+    "/db.js",
+    "/security.js",
+    "/password-reset-email.js",
+    "/package.json",
+    "/package-lock.json",
+    "/scripts/backup-postgres.js",
+    "/scripts/backup-tables.js",
+    "/test/server.test.js",
+    "/backups/familia-cartoes.json",
+    "/data/familia.db",
+    "/.env",
+    "/.env.example",
+    "/render.yaml",
+    "/README.md",
+    "/node_modules/pdfjs-dist/package.json",
+    "/vendor/pdfjs/pdf.sandbox.min.mjs",
+    "/vendor/pdfjs/wasm/quickjs-eval.js",
+    "/vendor/pdfjs/cmaps/../../server.js",
+    "/icons/../server.js"
+  ];
+  for (const path of blocked) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 404, path);
+  }
+
+  const allowed = [
+    "/",
+    "/index.html",
+    "/styles.css",
+    "/app.js",
+    "/expense-dashboard.js",
+    "/expense-filters.js",
+    "/expense-installments.js",
+    "/expense-report.js",
+    "/expense-shares.js",
+    "/invoice-import.js",
+    "/manifest.webmanifest",
+    "/offline.html",
+    "/sw.js",
+    "/icons/icon.svg",
+    "/icons/icon-180.png",
+    "/vendor/pdfjs/pdf.min.mjs",
+    "/vendor/pdfjs/pdf.worker.min.mjs",
+    "/vendor/pdfjs/cmaps/Adobe-CNS1-UCS2.bcmap",
+    "/vendor/pdfjs/standard_fonts/FoxitSerif.pfb",
+    "/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf"
+  ];
+  for (const path of allowed) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 200, path);
+    await response.arrayBuffer();
+  }
+});
+
+test("health endpoint reveals nothing beyond status", async () => {
+  const response = await fetch(`${baseUrl}/api/health`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: "ok" });
+});
+
+test("forgot password answers generically and stores only the token hash", async () => {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Forwarded-For": "203.0.113.20"
+  };
+  const missing = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: `ninguem-${process.pid}@familia.com` })
+  });
+  assert.equal(missing.status, 200);
+  const missingBody = await missing.json();
+
+  const originalLog = console.log;
+  console.log = () => {};
+  let existing;
+  try {
+    existing = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ email: "ana@familia.com" })
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  assert.equal(existing.status, 200);
+  assert.deepEqual(await existing.json(), missingBody);
+
+  const tokens = await db.all(
+    "SELECT token FROM password_reset_tokens WHERE user_id = 'user-ana'"
+  );
+  assert.equal(tokens.length, 1);
+  assert.match(tokens[0].token, /^[a-f0-9]{64}$/);
+  await db.run("DELETE FROM password_reset_tokens WHERE user_id = 'user-ana'");
+});
+
+test("forgot password is rate limited per account and IP", async () => {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Forwarded-For": "203.0.113.21"
+  };
+  const body = JSON.stringify({ email: `limite-${process.pid}@familia.com` });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const response = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+      method: "POST", headers, body
+    });
+    assert.equal(response.status, 200);
+  }
+  const limited = await fetch(`${baseUrl}/api/auth/forgot-password`, {
+    method: "POST", headers, body
+  });
+  assert.equal(limited.status, 429);
+});
+
+test("signup with invalid invitations is rate limited per IP", async () => {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Forwarded-For": "203.0.113.22"
+  };
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const response = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Tentativa",
+        email: `tentativa-${attempt}-${process.pid}@familia.com`,
+        password: "senha-segura",
+        inviteCode: "codigo-invalido"
+      })
+    });
+    assert.equal(response.status, 400);
+  }
+  const limited = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Tentativa",
+      email: `tentativa-final-${process.pid}@familia.com`,
+      password: "senha-segura",
+      inviteCode: "codigo-invalido"
+    })
+  });
+  assert.equal(limited.status, 429);
+});
+
+test("login failures are rate limited per account and IP", async () => {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Forwarded-For": "203.0.113.23"
+  };
+  const body = JSON.stringify({
+    email: `forca-bruta-${process.pid}@familia.com`,
+    password: "senha-errada"
+  });
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const response = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST", headers, body
+    });
+    assert.equal(response.status, 401);
+  }
+  const limited = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST", headers, body
+  });
+  assert.equal(limited.status, 429);
 });

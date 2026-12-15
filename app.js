@@ -780,7 +780,6 @@ onSubmit("#signup-form", async event => {
         name: form.get("name"),
         email: form.get("email"),
         password: form.get("password"),
-        familyName: form.get("familyName"),
         inviteCode: form.get("inviteCode")
       })
     });
@@ -1136,24 +1135,28 @@ function renderUserCardAccess(selectedCardIds = []) {
     : '<small>Nenhum cartão cadastrado.</small>';
   $("#user-card-access").hidden = $("#user-form [name=role]").value === "admin";
 }
+function setUserEditFieldsVisible(visible) {
+  $("#user-edit-fields").hidden = !visible;
+  document.querySelectorAll("#user-edit-fields input, #user-edit-fields select, #user-edit-fields button")
+    .forEach(field => { field.disabled = !visible; });
+  $("#user-submit").hidden = !visible;
+}
 function openUserCreate() {
   $("#user-form").reset();
   $("#user-form [name=id]").value = "";
-  $("#user-form [name=email]").disabled = false;
-  setAvatarSelection("person");
-  renderUserCardAccess();
   $("#invite-section").hidden = false;
   $("#invite-result").value = "";
   $("#invite-code").textContent = "";
-  $("#user-modal-title").textContent = "Novo membro";
-  $("#user-submit").textContent = "Adicionar membro";
-  renderColorPicker("#user-form [name=color]", "#user-color-picker");
+  $("#invite-help").textContent = "Gere um convite vinculado à sua família. A pessoa cria a própria conta e senha pelo link; depois você libera os cartões dela em \u201cEditar membro\u201d.";
+  $("#user-modal-title").textContent = "Convidar membro";
+  setUserEditFieldsVisible(false);
   open("#user-modal");
 }
 function openUserEdit(id) {
   const user = users.find(item => item.id === id);
   if (!user) return;
   $("#invite-section").hidden = true;
+  setUserEditFieldsVisible(true);
   $("#user-form [name=id]").value = user.id;
   $("#user-form [name=name]").value = user.name;
   $("#user-form [name=email]").value = user.email;
@@ -1247,15 +1250,14 @@ onSubmit("#user-form", async event => {
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
   const id = form.get("id");
+  if (!id) return; // novo membro entra somente pelo convite
   try {
-    await api(id ? `/api/users/${encodeURIComponent(id)}` : "/api/users", {
-      method: id ? "PATCH" : "POST",
+    await api(`/api/users/${encodeURIComponent(id)}`, {
+      method: "PATCH",
       body: JSON.stringify({
         name: form.get("name"),
-        email: form.get("email") || undefined,
         color: form.get("color"),
         avatar: form.get("avatar"),
-        password: "demo123",
         role: form.get("role"),
         cardIds: form.get("role") === "admin"
           ? []
@@ -1333,9 +1335,17 @@ $("#invoice-file").addEventListener("change", async event => {
   $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
     if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text(), billMonth);
-    else if (window.pdfjsLib) {
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-      const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    else {
+      const pdfjsLib = await import("/vendor/pdfjs/pdf.min.mjs");
+      pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+      const loadingTask = pdfjsLib.getDocument({
+        data: await file.arrayBuffer(),
+        cMapUrl: "/vendor/pdfjs/cmaps/",
+        cMapPacked: true,
+        standardFontDataUrl: "/vendor/pdfjs/standard_fonts/",
+        wasmUrl: "/vendor/pdfjs/wasm/"
+      });
+      const pdf = await loadingTask.promise;
       const lines = [];
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
         const page = await pdf.getPage(pageNumber);
@@ -1349,7 +1359,8 @@ $("#invoice-file").addEventListener("change", async event => {
         if (line) lines.push(line);
       }
       importedRows = parsePdfLines(lines, billMonth);
-    } else throw new Error("Leitor de PDF indisponível.");
+      await loadingTask.destroy();
+    }
     $("#file-name").textContent = file.name;
     renderImportedRows();
   } catch (error) {
@@ -1416,7 +1427,6 @@ $("#bill-month").value = billMonth;
 const inviteCode = new URLSearchParams(window.location.search).get("invite");
 if (inviteCode) {
   $("#signup-modal").querySelector('[name=inviteCode]').value = inviteCode;
-  $("#family-name-field").hidden = true;
   open("#signup-modal");
 }
 

@@ -13,8 +13,8 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Os gráficos de pessoa e cartão abrem as compras correspondentes; o relatório mensal pode ser baixado em CSV
 - Administração de membros
 - CRUD de compras, cartões, usuários, categorias e orçamentos
-- Cadastro público de novas famílias e criação de conta pelo login
-- Convites por link ou código vinculados à família do administrador
+- Cadastro somente com convite: não há criação pública de conta nem de família
+- Convites por link ou código vinculados à família do administrador; cada membro define a própria senha (não existe senha padrão nem criação direta pelo administrador)
 - Vinculação posterior de uma conta criada sem convite pelo código do administrador, com aplicação do perfil escolhido e transferência dos dados da família individual
 - Categorias e limites orçamentários por família, categoria ou membro
 - Importação assistida de CSV e leitura básica de PDF
@@ -37,16 +37,15 @@ npm start
 
 A aplicação estará disponível em `http://localhost:3000`.
 
-Em ambiente de desenvolvimento, os dados demonstrativos podem ser ativados com:
+Em ambiente de desenvolvimento, os dados demonstrativos podem ser ativados definindo a senha deles na hora:
 
 ```bash
-SEED_DEMO_DATA=true npm start
+SEED_DEMO_DATA=true SEED_DEMO_PASSWORD="escolha-uma-senha-local" npm start
 ```
 
-Usuários demonstrativos: `voce@familia.com`, `ana@familia.com` e `carlos@familia.com`.
-Senha inicial local: `demo123`.
+Usuários demonstrativos: `voce@familia.com`, `ana@familia.com` e `carlos@familia.com`, todos com a senha definida em `SEED_DEMO_PASSWORD`. Não existe senha demonstrativa fixa no código, e a validação de produção recusa subir com `SEED_DEMO_DATA=true`.
 
-Em produção, copie `.env.example` para `.env`, configure o domínio, HTTPS, SMTP e o administrador inicial. Não mantenha `SEED_DEMO_DATA=true`.
+Em produção, copie `.env.example` para `.env`, configure o domínio, HTTPS, o provedor de e-mail e o administrador inicial.
 
 ## PostgreSQL e implantação
 
@@ -60,7 +59,7 @@ DATABASE_URL="postgresql://usuario:senha@host:5432/banco" npm run migrate:postgr
 
 - Railway: crie um PostgreSQL no projeto e vincule `DATABASE_URL` ao serviço web.
 - Render: use o arquivo `render.yaml` ou crie o PostgreSQL e adicione a conexão ao web service.
-- Configure `NODE_ENV=production`, `APP_URL`, `SMTP_*`, `BOOTSTRAP_ADMIN_*` e `SEED_DEMO_DATA=false`.
+- Configure `NODE_ENV=production`, `APP_URL`, `RESEND_API_KEY`/`RESEND_FROM` (ou `SMTP_*`), `BOOTSTRAP_ADMIN_*` e `SEED_DEMO_DATA=false`. Depois do primeiro acesso, **remova as variáveis `BOOTSTRAP_ADMIN_*`** do ambiente.
 
 ### Implantação pelo Render
 
@@ -74,22 +73,23 @@ DATABASE_URL="postgresql://usuario:senha@host:5432/banco" npm run migrate:postgr
    - `BOOTSTRAP_FAMILY_NAME`.
 5. Implante o web service e aguarde o health check em `/api/health`.
 6. Entre com o e-mail e senha configurados.
-7. Depois configure o domínio personalizado no Render e atualize `APP_URL` para o domínio HTTPS final.
+7. **Remova as variáveis `BOOTSTRAP_ADMIN_*`** do serviço no Render — elas só servem para criar o primeiro administrador.
+8. Depois configure o domínio personalizado no Render e atualize `APP_URL` para o domínio HTTPS final.
 
 ## Domínio, HTTPS e backups
 
 - Railway e Render fornecem HTTPS para o domínio gerado. Configure o domínio personalizado no painel e aponte o DNS com os registros fornecidos pela plataforma.
 - Defina `APP_URL=https://seu-dominio.com` antes da primeira implantação.
 - Não use HTTP ou um domínio temporário no valor de `APP_URL` em produção.
-- Ative backups automáticos do PostgreSQL no painel do Railway ou Render.
-- Adicionalmente, execute backups locais verificados:
+- Ative backups automáticos do PostgreSQL no painel do Railway ou Render. **Atenção:** o PostgreSQL free do Render expira 30 dias após a criação (com 14 dias de carência) e não tem backup automático — confira a data no painel e faça upgrade ou migre antes do vencimento.
+- Adicionalmente, execute backups locais verificados (incluem todas as tabelas de dados; sessões e tokens de recuperação ficam fora de propósito):
 
 ```bash
 npm run backup:postgres
 npm run restore:postgres -- backups/arquivo.json
 ```
 
-Arquivos de backup são ignorados pelo Git. Guarde cópias criptografadas fora da plataforma e teste restauração periodicamente.
+Arquivos de backup são ignorados pelo Git e contêm hashes de senha: guarde cópias criptografadas fora da plataforma e teste a restauração periodicamente. Backups antigos incompletos só restauram com `--allow-incomplete-backup`. Após restaurar, todos precisam entrar de novo.
 
 Para desenvolvimento com reinicialização automática:
 
@@ -118,10 +118,17 @@ O PWA permite abrir a interface básica sem conexão, mas despesas e demais dado
 - Administradores podem visualizar e alterar registros de todos os membros.
 - Administradores podem gerenciar membros, cartões, categorias e orçamentos.
 - Administradores definem quais cartões cada membro pode acessar; membros começam sem acesso e visualizam as faturas autorizadas.
-- O administrador pode liberar um ou vários cartões na criação ou edição do membro; novos convites também começam sem acesso até essa configuração.
+- O administrador pode liberar um ou vários cartões na edição do membro; quem entra por convite começa sem acesso até essa configuração.
 - Membros podem alterar suas próprias compras e selecionar compras importadas sem responsável nos cartões liberados; administradores visualizam e alteram todas.
 - Quem criou uma família individual por engano pode abrir **Perfil** e vincular a conta com um código de convite ainda válido. Os dados e compras existentes são transferidos para a família do convite; o administrador poderá visualizá-los. A vinculação só é permitida quando a conta ainda é a única usuária da família original.
 - Ao registrar uma compra, o membro é vinculado automaticamente à própria conta, mesmo que envie outro responsável na requisição.
 - Administradores podem revisar e reatribuir qualquer compra; as parcelas futuras acompanham o responsável selecionado.
 
-Os dados agora são persistidos no servidor. Antes de publicar em produção, configure HTTPS, backups do banco, variáveis de ambiente seguras e um provedor de e-mail para recuperação de senha e convites. PDF e Open Finance ainda precisam de integração própria no servidor.
+### Autenticação
+
+- Senhas com bcrypt; sessões, tokens de recuperação e códigos de convite são guardados no banco somente como hash SHA-256.
+- Login, cadastro com convite, recuperação e resgate de convite têm limite de tentativas por IP/conta.
+- Redefinir a senha encerra todas as sessões e invalida todos os links de recuperação do usuário.
+- A recuperação de senha usa a API HTTPS do Resend (`RESEND_API_KEY` + `RESEND_FROM`) ou SMTP como alternativa; sem provedor configurado, nenhum e-mail é enviado.
+- Somente os arquivos do frontend são públicos; código do servidor, scripts, testes e backups retornam 404.
+- A leitura de PDF usa o PDF.js empacotado localmente (sem CDN), sempre no navegador.

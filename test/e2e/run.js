@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 
 const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "cart-o-e2e-"));
 const databasePath = path.join(temporaryDirectory, "test.db");
@@ -11,6 +12,7 @@ const result = spawnSync(process.execPath, ["node_modules/@playwright/test/cli.j
     ...process.env,
     DB_PATH: databasePath,
     SEED_DEMO_DATA: "true",
+    SEED_DEMO_PASSWORD: randomBytes(18).toString("base64url"),
     NODE_ENV: "test"
   },
   stdio: "inherit"

@@ -2,6 +2,9 @@
   "name": "familia-cartoes",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env scripts/validate-production.js && node --env-file-if-exists=.env server.js",
@@ -18,6 +21,7 @@
     "express": "^5.1.0",
     "helmet": "^8.1.0",
     "nodemailer": "^10.6.6",
+    "pdfjs-dist": "^6.5.438",
     "pg": "^8.16.3"
   },
   "devDependencies": {

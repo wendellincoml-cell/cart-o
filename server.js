@@ -2,41 +2,120 @@ import express from "express";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import bcrypt from "bcryptjs";
-import nodemailer from "nodemailer";
-import { db, databaseType } from "./db.js";
+import { db } from "./db.js";
 import { getMonthExpenseRows } from "./expense-dashboard.js";
 import { splitAmountEqually } from "./expense-shares.js";
+import { createOpaqueToken, createRateLimiter, hashToken } from "./security.js";
+import { sendPasswordResetEmail } from "./password-reset-email.js";
 
 const app = express();
 app.disable("x-powered-by");
+// No Render há um proxy na frente do serviço; sem isto req.ip seria o IP do
+// balanceador e todos os usuários compartilhariam o mesmo limite de tentativas.
+if (process.env.NODE_ENV === "production" || process.env.TRUST_PROXY === "true") {
+  app.set("trust proxy", 1);
+}
 app.use(helmet({
   contentSecurityPolicy: process.env.NODE_ENV === "production" ? {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", "https://cdnjs.cloudflare.com"],
-      workerSrc: ["'self'", "https://cdnjs.cloudflare.com", "blob:"],
+      // 'wasm-unsafe-eval' permite compilar o WASM local do PDF.js (decodificação
+      // de imagens); não libera eval de JavaScript.
+      scriptSrc: ["'self'", "'wasm-unsafe-eval'"],
+      workerSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", "data:"],
-      connectSrc: ["'self'"]
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"]
     }
   } : false
 }));
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
-app.use(express.static(process.cwd()));
 
-const loginAttempts = new Map();
+// Arquivos públicos por allowlist: só o frontend e os ativos do PDF.js
+// empacotado localmente. Código do servidor, scripts, testes, backups e o
+// banco local nunca são servidos.
+const publicFiles = new Map([
+  ["/", "index.html"],
+  ["/index.html", "index.html"],
+  ["/offline.html", "offline.html"],
+  ["/styles.css", "styles.css"],
+  ["/app.js", "app.js"],
+  ["/expense-dashboard.js", "expense-dashboard.js"],
+  ["/expense-filters.js", "expense-filters.js"],
+  ["/expense-installments.js", "expense-installments.js"],
+  ["/expense-report.js", "expense-report.js"],
+  ["/expense-shares.js", "expense-shares.js"],
+  ["/invoice-import.js", "invoice-import.js"],
+  ["/manifest.webmanifest", "manifest.webmanifest"],
+  ["/sw.js", "sw.js"],
+  ["/icons/icon.svg", "icons/icon.svg"],
+  ["/icons/icon-180.png", "icons/icon-180.png"],
+  ["/icons/icon-192.png", "icons/icon-192.png"],
+  ["/icons/icon-512.png", "icons/icon-512.png"],
+  ["/vendor/pdfjs/pdf.min.mjs", "node_modules/pdfjs-dist/build/pdf.min.mjs"],
+  ["/vendor/pdfjs/pdf.worker.min.mjs", "node_modules/pdfjs-dist/build/pdf.worker.min.mjs"]
+]);
+// Ativos de dados do PDF.js (mapas de caracteres, fontes padrão e decodificadores
+// de imagem), somente nomes de arquivo simples dentro dessas pastas da biblioteca.
+const pdfjsAssetDirs = new Map([
+  ["/vendor/pdfjs/cmaps/", "node_modules/pdfjs-dist/cmaps"],
+  ["/vendor/pdfjs/standard_fonts/", "node_modules/pdfjs-dist/standard_fonts"],
+  ["/vendor/pdfjs/wasm/", "node_modules/pdfjs-dist/wasm"],
+  ["/vendor/pdfjs/iccs/", "node_modules/pdfjs-dist/iccs"]
+]);
+const pdfjsAssetName = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(bcmap|pfb|ttf|otf|wasm|icc|js)$/;
+
+app.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") return next();
+  let file = publicFiles.get(req.path);
+  if (!file) {
+    for (const [prefix, directory] of pdfjsAssetDirs) {
+      if (!req.path.startsWith(prefix)) continue;
+      const name = req.path.slice(prefix.length);
+      // O sandbox de scripting do PDF.js nunca é servido nem usado.
+      if (pdfjsAssetName.test(name) && !name.includes("quickjs") && !name.includes("sandbox")) {
+        file = path.join(directory, name);
+      }
+      break;
+    }
+  }
+  if (!file) return next();
+  const absolute = path.join(process.cwd(), file);
+  if (!fs.existsSync(absolute)) return next();
+  if (req.path === "/sw.js" || req.path === "/" || req.path === "/index.html") {
+    res.setHeader("Cache-Control", "no-cache");
+  }
+  res.sendFile(absolute);
+});
+
+// Limites de tentativas (falhas) pensados para uso familiar: apertados o
+// bastante contra força bruta, folgados para erros legítimos de digitação.
+const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+const loginIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 30 });
+const signupLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+const forgotLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 5 });
+const forgotIpLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
+const inviteRedeemLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+const resetLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+const rateLimiters = [
+  loginLimiter, loginIpLimiter, signupLimiter, forgotLimiter,
+  forgotIpLimiter, inviteRedeemLimiter, resetLimiter
+];
+const tooManyAttempts = res =>
+  res.status(429).json({ error: "Muitas tentativas. Aguarde alguns minutos e tente de novo." });
 
 const cleanupExpiredData = async () => {
   const now = new Date().toISOString();
   await db.run("DELETE FROM sessions WHERE expires_at <= ?", [now]);
   await db.run("DELETE FROM password_reset_tokens WHERE expires_at <= ?", [now]);
   await db.run("DELETE FROM family_invitations WHERE expires_at <= ? AND used_by IS NULL", [now]);
-  const cutoff = Date.now() - 15 * 60 * 1000;
-  for (const [key, attempt] of loginAttempts) {
-    if (attempt.startedAt < cutoff) loginAttempts.delete(key);
-  }
+  for (const limiter of rateLimiters) limiter.cleanup();
 };
 cleanupExpiredData();
 setInterval(cleanupExpiredData, 15 * 60 * 1000).unref();
@@ -44,14 +123,9 @@ setInterval(cleanupExpiredData, 15 * 60 * 1000).unref();
 app.get("/api/health", async (req, res) => {
   try {
     await db.get("SELECT 1 AS health");
-    res.json({
-      status: "ok",
-      production: process.env.NODE_ENV === "production",
-      demoData: process.env.SEED_DEMO_DATA === "true",
-      database: databaseType
-    });
+    res.json({ status: "ok" });
   } catch (error) {
-    res.status(503).json({ status: "unavailable", database: databaseType });
+    res.status(503).json({ status: "unavailable" });
   }
 });
 
@@ -65,10 +139,32 @@ app.use((req, res, next) => {
   next();
 });
 
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+// O cookie carrega o token original; o banco guarda só o hash dele.
+const createSession = async (executor, userId) => {
+  const token = createOpaqueToken(32);
+  await executor.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
+    hashToken(token),
+    userId,
+    new Date(Date.now() + SESSION_MAX_AGE_MS).toISOString()
+  ]);
+  return token;
+};
+
+const setSessionCookie = (res, token) => {
+  res.cookie("session", token, {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: process.env.NODE_ENV === "production",
+    maxAge: SESSION_MAX_AGE_MS
+  });
+};
+
 const getSessionUser = async req => {
-  const sessionId = req.cookies?.session;
-  if (!sessionId) return null;
-  const session = await db.get("SELECT * FROM sessions WHERE id = ?", [sessionId]);
+  const sessionToken = req.cookies?.session;
+  if (!sessionToken) return null;
+  const session = await db.get("SELECT * FROM sessions WHERE id = ?", [hashToken(sessionToken)]);
   if (!session || new Date(session.expires_at) <= new Date()) return null;
   return await db.get("SELECT id, family_id, name, email, role, color, avatar FROM users WHERE id = ?", [session.user_id]) || null;
 };
@@ -283,31 +379,34 @@ const canLinkInvitation = async user => {
   return Number(result?.count) === 1;
 };
 
+// Hash descartável para igualar o tempo de resposta quando o e-mail não
+// existe, evitando revelar quais e-mails estão cadastrados pelo relógio.
+let dummyPasswordHash;
+const getDummyPasswordHash = () => {
+  dummyPasswordHash ??= bcrypt.hash(createOpaqueToken(32), 12);
+  return dummyPasswordHash;
+};
+
 app.post("/api/auth/login", async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   if (!email || !password) return res.status(400).json({ error: "E-mail e senha são obrigatórios." });
   const attemptKey = `${req.ip}:${email}`;
-  const attempt = loginAttempts.get(attemptKey);
-  if (attempt?.count >= 10) {
-    return res.status(429).json({ error: "Muitas tentativas. Aguarde alguns minutos." });
+  if (loginLimiter.isLimited(attemptKey) || loginIpLimiter.isLimited(req.ip)) {
+    return tooManyAttempts(res);
   }
   const user = await db.get("SELECT * FROM users WHERE email = ?", [email]);
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    loginAttempts.set(attemptKey, {
-      count: (attempt?.count || 0) + 1,
-      startedAt: attempt?.startedAt || Date.now()
-    });
+  const passwordMatches = await bcrypt.compare(
+    password,
+    user?.password_hash || await getDummyPasswordHash()
+  );
+  if (!user || !passwordMatches) {
+    loginLimiter.record(attemptKey);
+    loginIpLimiter.record(req.ip);
     return res.status(401).json({ error: "E-mail ou senha inválidos." });
   }
-  loginAttempts.delete(attemptKey);
-  const sessionId = crypto.randomUUID();
-  await db.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
-    sessionId,
-    user.id,
-    new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
-  ]);
-  res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
+  loginLimiter.clear(attemptKey);
+  setSessionCookie(res, await createSession(db, user.id));
   res.json({
     user: publicUser(user),
     ...(await familyStatement(user.family_id, user)),
@@ -315,14 +414,33 @@ app.post("/api/auth/login", async (req, res) => {
   });
 });
 
+// Cadastro somente com convite: não existe mais criação pública de família.
 app.post("/api/auth/signup", async (req, res) => {
   const name = String(req.body.name || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const inviteCode = String(req.body.inviteCode || "").trim();
+  if (signupLimiter.isLimited(req.ip)) return tooManyAttempts(res);
+  if (!inviteCode) {
+    signupLimiter.record(req.ip);
+    return res.status(403).json({
+      error: "O cadastro é somente com convite. Peça um link ou código ao administrador da família."
+    });
+  }
   if (!name || !email || password.length < 8) {
     return res.status(400).json({ error: "Nome, e-mail e uma senha de pelo menos 8 caracteres são obrigatórios." });
   }
+  const inviteHash = hashToken(inviteCode);
+  // Checagem rápida antes do hash caro; a transação abaixo revalida tudo.
+  const existingInvite = await db.get("SELECT * FROM family_invitations WHERE code = ?", [inviteHash]);
+  if (!existingInvite || existingInvite.used_by || new Date(existingInvite.expires_at) <= new Date()) {
+    signupLimiter.record(req.ip);
+    return res.status(400).json({ error: "Convite inválido ou expirado." });
+  }
+  if (await db.get("SELECT id FROM users WHERE email = ?", [email])) {
+    return res.status(409).json({ error: "Este e-mail já está cadastrado." });
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
   let result;
   try {
     result = await db.transaction(async tx => {
@@ -330,24 +448,13 @@ app.post("/api/auth/signup", async (req, res) => {
         return { error: "Este e-mail já está cadastrado.", status: 409 };
       }
 
-      let familyId;
-      let role = "admin";
       const now = new Date().toISOString();
-      if (inviteCode) {
-        const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [inviteCode]);
-        if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
-          return { error: "Convite inválido ou expirado.", status: 400 };
-        }
-        familyId = invitation.family_id;
-        role = invitation.role === "admin" ? "admin" : "member";
-      } else {
-        familyId = crypto.randomUUID();
-        await tx.run("INSERT INTO families (id, name, created_at) VALUES (?, ?, ?)", [
-          familyId,
-          String(req.body.familyName || "").trim() || `${name} e família`,
-          now
-        ]);
+      const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [inviteHash]);
+      if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
+        return { error: "Convite inválido ou expirado.", status: 400 };
       }
+      const familyId = invitation.family_id;
+      const role = invitation.role === "admin" ? "admin" : "member";
 
       const userId = crypto.randomUUID();
       await tx.run(`
@@ -358,41 +465,40 @@ app.post("/api/auth/signup", async (req, res) => {
         familyId,
         name,
         email,
-        bcrypt.hashSync(password, 12),
+        passwordHash,
         role,
         req.body.color || "#7059d8",
         req.body.avatar || "person",
         now
       ]);
 
-      if (inviteCode) {
-        const claimed = await tx.run(
-          "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
-          [userId, now, inviteCode, now]
-        );
-        if (!claimed.changes) {
-          const error = new Error("Convite inválido ou expirado.");
-          error.statusCode = 400;
-          throw error;
-        }
+      const claimed = await tx.run(
+        "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+        [userId, now, inviteHash, now]
+      );
+      if (!claimed.changes) {
+        const error = new Error("Convite inválido ou expirado.");
+        error.statusCode = 400;
+        throw error;
       }
       const user = await tx.get("SELECT * FROM users WHERE id = ?", [userId]);
-      const sessionId = crypto.randomUUID();
-      await tx.run("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)", [
-        sessionId,
-        userId,
-        new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
-      ]);
-      return { user, sessionId };
+      const sessionToken = await createSession(tx, userId);
+      return { user, sessionToken };
     });
   } catch (error) {
-    if (error.statusCode === 400) return res.status(400).json({ error: error.message });
+    if (error.statusCode === 400) {
+      signupLimiter.record(req.ip);
+      return res.status(400).json({ error: error.message });
+    }
     throw error;
   }
 
-  if (result.error) return res.status(result.status).json({ error: result.error });
-  const { user, sessionId } = result;
-  res.cookie("session", sessionId, { httpOnly: true, sameSite: "strict", secure: process.env.NODE_ENV === "production", maxAge: 7 * 24 * 60 * 60 * 1000 });
+  if (result.error) {
+    if (result.status === 400) signupLimiter.record(req.ip);
+    return res.status(result.status).json({ error: result.error });
+  }
+  const { user, sessionToken } = result;
+  setSessionCookie(res, sessionToken);
   res.status(201).json({
     user: publicUser(user),
     ...(await familyStatement(user.family_id, user)),
@@ -401,63 +507,74 @@ app.post("/api/auth/signup", async (req, res) => {
 });
 
 app.post("/api/auth/logout", requireAuth, async (req, res) => {
-  await db.run("DELETE FROM sessions WHERE id = ?", [req.cookies.session]);
+  await db.run("DELETE FROM sessions WHERE id = ?", [hashToken(req.cookies.session)]);
   res.clearCookie("session");
   res.json({ ok: true });
 });
 
-const sendPasswordResetEmail = async (email, token) => {
-  if (!process.env.SMTP_HOST) {
-    if (process.env.NODE_ENV !== "production") {
-      console.log(`Link de recuperação: ${process.env.APP_URL || "http://localhost:3000"}?reset=${token}`);
-    }
-    return;
-  }
-  const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: process.env.SMTP_SECURE === "true",
-    auth: process.env.SMTP_USER ? {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS
-    } : undefined
-  });
-  await transporter.sendMail({
-    from: process.env.SMTP_FROM || process.env.SMTP_USER,
-    to: email,
-    subject: "Recuperação de senha - Família Cartões",
-    text: `Use este link para definir uma nova senha: ${process.env.APP_URL || "http://localhost:3000"}?reset=${token}\n\nO link expira em 1 hora.`
-  });
-};
-
 app.post("/api/auth/forgot-password", async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
-  const user = await db.get("SELECT * FROM users WHERE email = ?", [email]);
+  const attemptKey = `${req.ip}:${email}`;
+  if (forgotLimiter.isLimited(attemptKey) || forgotIpLimiter.isLimited(req.ip)) {
+    return tooManyAttempts(res);
+  }
+  forgotLimiter.record(attemptKey);
+  forgotIpLimiter.record(req.ip);
+
+  const user = email
+    ? await db.get("SELECT * FROM users WHERE email = ?", [email])
+    : undefined;
   if (user) {
-    const token = crypto.randomBytes(32).toString("hex");
+    const token = createOpaqueToken(32);
+    const tokenHash = hashToken(token);
+    // Só o link mais recente vale.
+    await db.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [user.id]);
     await db.run("INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)", [
-      token,
+      tokenHash,
       user.id,
       new Date(Date.now() + 60 * 60 * 1000).toISOString()
     ]);
-    try {
-      await sendPasswordResetEmail(email, token);
-    } catch (error) {
-      console.error("Falha ao enviar e-mail de recuperação:", error);
-      await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [token]);
-    }
+    // Envio fora do caminho da resposta: o tempo de resposta não revela se o
+    // e-mail existe. Se o envio falhar, o token é descartado.
+    sendPasswordResetEmail({ email, token })
+      .then(async result => {
+        if (!result.delivered) {
+          console.error("Recuperação de senha sem provedor de e-mail configurado (RESEND_API_KEY ou SMTP_HOST).");
+          await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [tokenHash]);
+        }
+      })
+      .catch(async error => {
+        console.error("Falha ao enviar e-mail de recuperação:", error.message);
+        await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [tokenHash]);
+      });
   }
-  res.json({ ok: true });
+  // Resposta idêntica exista ou não a conta.
+  res.json({
+    ok: true,
+    message: "Se o e-mail estiver cadastrado, você receberá as instruções de recuperação."
+  });
 });
 
 app.post("/api/auth/reset-password", async (req, res) => {
   const token = String(req.body.token || "");
   const password = String(req.body.password || "");
   if (password.length < 8) return res.status(400).json({ error: "A senha deve ter pelo menos 8 caracteres." });
-  const reset = await db.get("SELECT * FROM password_reset_tokens WHERE token = ?", [token]);
-  if (!reset || new Date(reset.expires_at) <= new Date()) return res.status(400).json({ error: "Link inválido ou expirado." });
-  await db.run("UPDATE users SET password_hash = ? WHERE id = ?", [bcrypt.hashSync(password, 12), reset.user_id]);
-  await db.run("DELETE FROM password_reset_tokens WHERE token = ?", [token]);
+  if (resetLimiter.isLimited(req.ip)) return tooManyAttempts(res);
+  const tokenHash = hashToken(token);
+  const reset = await db.get("SELECT * FROM password_reset_tokens WHERE token = ?", [tokenHash]);
+  if (!reset || new Date(reset.expires_at) <= new Date()) {
+    resetLimiter.record(req.ip);
+    return res.status(400).json({ error: "Link inválido ou expirado." });
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  await db.transaction(async tx => {
+    await tx.run("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, reset.user_id]);
+    // Trocar a senha expulsa qualquer sessão aberta e invalida todos os
+    // links de recuperação do usuário.
+    await tx.run("DELETE FROM sessions WHERE user_id = ?", [reset.user_id]);
+    await tx.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [reset.user_id]);
+  });
+  res.clearCookie("session");
   res.json({ ok: true });
 });
 
@@ -489,6 +606,9 @@ app.patch("/api/profile", requireAuth, async (req, res) => {
 app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
   const code = String(req.body.code || "").trim();
   if (!code) return res.status(400).json({ error: "Informe o código do administrador." });
+  const attemptKey = `${req.ip}:${req.user.id}`;
+  if (inviteRedeemLimiter.isLimited(attemptKey)) return tooManyAttempts(res);
+  const codeHash = hashToken(code);
 
   const result = await db.transaction(async tx => {
     const user = await tx.get("SELECT * FROM users WHERE id = ?", [req.user.id]);
@@ -504,7 +624,7 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
       return { error: "Esta conta já foi vinculada a outra família.", status: 409 };
     }
 
-    const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [code]);
+    const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [codeHash]);
     const now = new Date().toISOString();
     if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date() || invitation.family_id === user.family_id) {
       return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
@@ -512,7 +632,7 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
 
     const claimed = await tx.run(
       "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
-      [user.id, now, code, now]
+      [user.id, now, codeHash, now]
     );
     if (!claimed.changes) return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
 
@@ -549,7 +669,10 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
     return { user: linkedUser };
   });
 
-  if (result.error) return res.status(result.status).json({ error: result.error });
+  if (result.error) {
+    if (result.status === 400) inviteRedeemLimiter.record(attemptKey);
+    return res.status(result.status).json({ error: result.error });
+  }
   res.json({
     user: publicUser(result.user),
     ...(await familyStatement(result.user.family_id, result.user)),
@@ -557,35 +680,24 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
   });
 });
 
+// Criação direta de membro foi removida: ninguém nasce com senha definida por
+// outra pessoa (nem padrão, nem escolhida pelo administrador). Membro novo
+// entra somente pelo convite, definindo a própria senha no cadastro.
 app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {
-  const name = String(req.body.name || "").trim();
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const role = req.body.role === "admin" ? "admin" : "member";
-  const password = String(req.body.password || "demo123");
-  if (!name || !email) return res.status(400).json({ error: "Nome e e-mail são obrigatórios." });
-  if (await db.get("SELECT id FROM users WHERE email = ?", [email])) return res.status(409).json({ error: "Este e-mail já está cadastrado." });
-  const cardIds = role === "admin" ? [] : await validateCardIds(req.user.family_id, req.body.cardIds ?? []);
-  if (!cardIds) return res.status(400).json({ error: "Um ou mais cartões selecionados são inválidos." });
-  const id = crypto.randomUUID();
-  await db.transaction(async tx => {
-    await tx.run(`
-      INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [id, req.user.family_id, name, email, bcrypt.hashSync(password, 12), role, req.body.color || "#7059d8", req.body.avatar || "person", new Date().toISOString()]);
-    await saveCardAccess(tx, id, cardIds);
+  res.status(410).json({
+    error: "Novos membros entram somente por convite. Gere um link ou código em \"Convidar membro\"."
   });
-  res.status(201).json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [id])));
 });
 
 app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
-  const code = crypto.randomBytes(6).toString("base64url");
+  const code = createOpaqueToken(16);
   const role = req.body.role === "admin" ? "admin" : "member";
   const now = new Date();
   await db.run(`
     INSERT INTO family_invitations (code, family_id, role, created_by, expires_at, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
   `, [
-    code,
+    hashToken(code),
     req.user.family_id,
     role,
     req.user.id,
@@ -627,8 +739,18 @@ app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
 
 app.delete("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
   if (req.params.id === req.user.id) return res.status(400).json({ error: "Você não pode remover a própria conta." });
-  const result = await db.run("DELETE FROM users WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
-  if (!result.changes) return res.status(404).json({ error: "Membro não encontrado." });
+  const member = await db.get(
+    "SELECT id FROM users WHERE id = ? AND family_id = ?",
+    [req.params.id, req.user.family_id]
+  );
+  if (!member) return res.status(404).json({ error: "Membro não encontrado." });
+  await db.transaction(async tx => {
+    // Quem entrou por convite fica referenciado nele; desvincula antes de
+    // apagar para a exclusão não falhar na chave estrangeira.
+    await tx.run("UPDATE family_invitations SET used_by = NULL WHERE used_by = ?", [member.id]);
+    await tx.run("UPDATE family_invitations SET created_by = ? WHERE created_by = ?", [req.user.id, member.id]);
+    await tx.run("DELETE FROM users WHERE id = ?", [member.id]);
+  });
   res.json({ ok: true });
 });
 
@@ -1116,6 +1238,10 @@ app.delete("/api/budgets/:id", requireAuth, requireAdmin, async (req, res) => {
   const result = await db.run("DELETE FROM budgets WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!result.changes) return res.status(404).json({ error: "Orçamento não encontrado." });
   res.json({ ok: true });
+});
+
+app.use((req, res) => {
+  res.status(404).json({ error: "Não encontrado." });
 });
 
 app.use((error, req, res, next) => {

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 async function loginAsAdmin(page) {
   await page.goto("/");
   await page.locator('#login-form [name="email"]').fill("voce@familia.com");
-  await page.locator('#login-form [name="password"]').fill("demo123");
+  await page.locator('#login-form [name="password"]').fill(process.env.SEED_DEMO_PASSWORD);
   await page.locator("#login-form button[type=submit]").click();
   await expect(page.locator("#dashboard")).toHaveClass(/active/);
 }

@@ -16,6 +16,7 @@ export default defineConfig({
     env: {
       PORT: "3018",
       SEED_DEMO_DATA: "true",
+      SEED_DEMO_PASSWORD: process.env.SEED_DEMO_PASSWORD,
       NODE_ENV: "test"
     }
   }
