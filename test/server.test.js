@@ -162,18 +162,61 @@ test("invoice imports are unassigned and saved as a single transaction", async (
     body: JSON.stringify({
       cardId: session.cards[0].id,
       expenses: [
-        { description: `Compra importada ${process.pid}`, amount: 300, date: "2026-12-10", installments: 3 },
+        {
+          description: `Compra importada ${process.pid}`,
+          amount: 35.9,
+          date: "2026-10-10",
+          installments: 10,
+          amountIsInstallment: true,
+          installmentNumber: 3,
+          installmentStartMonth: "2026-12"
+        },
         { description: `Outra compra importada ${process.pid}`, amount: 80, date: "2026-12-11", installments: 1 }
       ]
     })
   });
   assert.equal(response.status, 201);
-  assert.deepEqual(await response.json(), { imported: 2 });
-  const imported = await db.get("SELECT id, user_id, card_id, installments FROM expenses WHERE description = ?", [`Compra importada ${process.pid}`]);
+  assert.deepEqual(await response.json(), { imported: 2, alreadyTracked: 0 });
+  const imported = await db.get(`
+    SELECT id, user_id, card_id, amount, installments, amount_is_installment,
+           installment_start_month, installment_start_number
+    FROM expenses WHERE description = ?
+  `, [`Compra importada ${process.pid}`]);
   importedExpenseId = imported.id;
   assert.equal(imported.user_id, null);
   assert.equal(imported.card_id, session.cards[0].id);
-  assert.equal(imported.installments, 3);
+  assert.equal(imported.amount, 35.9);
+  assert.equal(imported.installments, 10);
+  assert.equal(imported.amount_is_installment, 1);
+  assert.equal(imported.installment_start_month, "2026-12");
+  assert.equal(imported.installment_start_number, 3);
+  const updatedSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(result => result.json());
+  const importedInSession = updatedSession.expenses.find(expense => expense.id === imported.id);
+  assert.equal(Boolean(importedInSession.amountIsInstallment), true);
+  assert.equal(importedInSession.installmentStartMonth, "2026-12");
+  assert.equal(importedInSession.installmentStartNumber, 3);
+
+  const nextStatement = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      cardId: session.cards[0].id,
+      expenses: [{
+        description: `Compra importada ${process.pid}`,
+        amount: 35.9,
+        date: "2026-10-10",
+        installments: 10,
+        amountIsInstallment: true,
+        installmentNumber: 4,
+        installmentStartMonth: "2027-01"
+      }]
+    })
+  });
+  assert.equal(nextStatement.status, 201);
+  assert.deepEqual(await nextStatement.json(), { imported: 0, alreadyTracked: 1 });
+  assert.equal(await db.get("SELECT COUNT(*) AS count FROM expenses WHERE description = ?", [
+    `Compra importada ${process.pid}`
+  ]).then(row => row.count), 1);
 });
 
 test("authenticated user can create an expense", async () => {
@@ -226,7 +269,7 @@ test("member can claim an unassigned purchase and administrator can reassign it"
   assert.equal(claim.status, 200);
   const claimed = await claim.json();
   assert.equal(claimed.userId, session.user.id);
-  assert.equal(claimed.installments, 3);
+  assert.equal(claimed.installments, 10);
 
   const reassignment = await fetch(`${baseUrl}/api/expenses/${importedExpenseId}`, {
     method: "PATCH",

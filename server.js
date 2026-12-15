@@ -130,7 +130,10 @@ const familyStatement = async (familyId, requester) => {
         SELECT expenses.id, expenses.description, expenses.amount,
                expenses.purchase_date AS date, expenses.user_id AS "userId",
                users.name AS "userName", expenses.card_id AS "cardId",
-               expenses.category_id AS "categoryId", expenses.installments, expenses.status
+               expenses.category_id AS "categoryId", expenses.installments, expenses.status,
+               expenses.amount_is_installment AS "amountIsInstallment",
+               expenses.installment_start_month AS "installmentStartMonth",
+               expenses.installment_start_number AS "installmentStartNumber"
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
         WHERE expenses.family_id = ?
@@ -139,7 +142,10 @@ const familyStatement = async (familyId, requester) => {
         SELECT expenses.id, expenses.description, expenses.amount,
                expenses.purchase_date AS date, expenses.user_id AS "userId",
                users.name AS "userName", expenses.card_id AS "cardId",
-               expenses.category_id AS "categoryId", expenses.installments, expenses.status
+               expenses.category_id AS "categoryId", expenses.installments, expenses.status,
+               expenses.amount_is_installment AS "amountIsInstallment",
+               expenses.installment_start_month AS "installmentStartMonth",
+               expenses.installment_start_number AS "installmentStartNumber"
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
         WHERE expenses.family_id = ?
@@ -603,7 +609,10 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     description: String(row.description || "").trim(),
     amount: Number(row.amount),
     date: String(row.date || ""),
-    installments: Number(row.installments)
+    installments: Number(row.installments),
+    amountIsInstallment: row.amountIsInstallment === true,
+    installmentNumber: row.amountIsInstallment === true ? Number(row.installmentNumber) : 1,
+    installmentStartMonth: row.amountIsInstallment === true ? String(row.installmentStartMonth || "") : null
   }));
   if (purchases.some(purchase =>
     !purchase.description ||
@@ -611,7 +620,13 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     purchase.amount <= 0 ||
     !/^\d{4}-\d{2}-\d{2}$/.test(purchase.date) ||
     !Number.isInteger(purchase.installments) ||
-    purchase.installments < 1
+    purchase.installments < 1 ||
+    (purchase.amountIsInstallment && (
+      !Number.isInteger(purchase.installmentNumber) ||
+      purchase.installmentNumber < 1 ||
+      purchase.installmentNumber > purchase.installments ||
+      !/^\d{4}-(0[1-9]|1[0-2])$/.test(purchase.installmentStartMonth)
+    ))
   )) {
     return res.status(400).json({ error: "Uma ou mais compras importadas são inválidas." });
   }
@@ -621,15 +636,56 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     ...purchase
   }));
   const createdAt = new Date().toISOString();
-  await db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
+    let importedCount = 0;
+    let alreadyTrackedCount = 0;
     for (const purchase of imported) {
+      if (purchase.amountIsInstallment) {
+        const existingRows = await tx.all(`
+          SELECT description, amount, purchase_date, installments,
+                 installment_start_month, installment_start_number
+          FROM expenses
+          WHERE family_id = ? AND card_id = ? AND amount_is_installment = TRUE
+            AND amount = ? AND purchase_date = ? AND installments = ?
+        `, [
+          req.user.family_id, cardId, purchase.amount, purchase.date, purchase.installments
+        ]);
+        const descriptionKey = purchase.description.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+        const isAlreadyTracked = existingRows.some(existing => {
+          const existingDescriptionKey = existing.description.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+          if (existingDescriptionKey !== descriptionKey || !existing.installment_start_month) return false;
+          const startIndex = Number(existing.installment_start_month.slice(0, 4)) * 12
+            + Number(existing.installment_start_month.slice(5, 7));
+          const importIndex = Number(purchase.installmentStartMonth.slice(0, 4)) * 12
+            + Number(purchase.installmentStartMonth.slice(5, 7));
+          const expectedNumber = Number(existing.installment_start_number) + importIndex - startIndex;
+          return importIndex >= startIndex &&
+            expectedNumber <= Number(existing.installments) &&
+            purchase.installmentNumber === expectedNumber;
+        });
+        if (isAlreadyTracked) {
+          alreadyTrackedCount++;
+          continue;
+        }
+      }
+
       await tx.run(`
-        INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
-        VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, 'planned', ?)
-      `, [purchase.id, req.user.family_id, purchase.description, purchase.amount, purchase.date, cardId, purchase.installments, createdAt]);
+        INSERT INTO expenses (
+          id, family_id, description, amount, purchase_date, user_id, card_id, category_id,
+          installments, amount_is_installment, installment_start_month, installment_start_number,
+          status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, 'planned', ?)
+      `, [
+        purchase.id, req.user.family_id, purchase.description, purchase.amount, purchase.date, cardId,
+        purchase.installments, purchase.amountIsInstallment, purchase.installmentStartMonth,
+        purchase.installmentNumber, createdAt
+      ]);
+      importedCount++;
     }
+    return { imported: importedCount, alreadyTracked: alreadyTrackedCount };
   });
-  res.status(201).json({ imported: imported.length });
+  res.status(201).json(result);
 });
 
 app.patch("/api/expenses/:id", requireAuth, async (req, res) => {

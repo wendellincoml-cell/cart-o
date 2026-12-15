@@ -16,6 +16,9 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Vinculação posterior de uma conta criada sem convite pelo código do administrador, com aplicação do perfil escolhido e transferência dos dados da família individual
 - Categorias e limites orçamentários por família, categoria ou membro
 - Importação assistida de CSV e leitura básica de PDF
+- A importação preserva o valor da parcela como aparece na fatura e segue a numeração identificada (por exemplo, 3/10); nas faturas seguintes, reconhece a sequência já registrada para não duplicar a compra nem recalcular o valor
+- PDFs/CSVs são lidos no navegador: o arquivo e o texto bruto extraído não são enviados nem salvos; somente os lançamentos confirmados são persistidos
+- Valores negativos não são importados como compras
 - Compras importadas ficam sem responsável até que os membros as selecionem; a importação permite escolher o cartão da fatura
 - Responsividade para celular e desktop
 - Instalação como PWA em dispositivos compatíveis

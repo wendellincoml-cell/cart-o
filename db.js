@@ -192,6 +192,9 @@ await db.exec(`
     card_id TEXT NOT NULL,
     category_id TEXT,
     installments INTEGER NOT NULL DEFAULT 1,
+    amount_is_installment BOOLEAN NOT NULL DEFAULT FALSE,
+    installment_start_month TEXT,
+    installment_start_number INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'planned',
     created_at TEXT NOT NULL,
     FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
@@ -215,6 +218,9 @@ await db.exec(`
 `);
 
 if (usingPostgres) {
+  await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS amount_is_installment BOOLEAN NOT NULL DEFAULT FALSE");
+  await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS installment_start_month TEXT");
+  await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS installment_start_number INTEGER NOT NULL DEFAULT 1");
   const expenseUserColumn = await db.get(`
     SELECT is_nullable FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'expenses' AND column_name = 'user_id'
@@ -237,6 +243,9 @@ if (usingPostgres) {
           card_id TEXT NOT NULL,
           category_id TEXT,
           installments INTEGER NOT NULL DEFAULT 1,
+          amount_is_installment BOOLEAN NOT NULL DEFAULT FALSE,
+          installment_start_month TEXT,
+          installment_start_number INTEGER NOT NULL DEFAULT 1,
           status TEXT NOT NULL DEFAULT 'planned',
           created_at TEXT NOT NULL,
           FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
@@ -253,6 +262,16 @@ if (usingPostgres) {
       await tx.exec("DROP TABLE expenses");
       await tx.exec("ALTER TABLE expenses_new RENAME TO expenses");
     });
+  }
+  const migratedExpenseColumns = await db.all("PRAGMA table_info(expenses)");
+  if (!migratedExpenseColumns.some(column => column.name === "amount_is_installment")) {
+    await db.exec("ALTER TABLE expenses ADD COLUMN amount_is_installment BOOLEAN NOT NULL DEFAULT FALSE");
+  }
+  if (!migratedExpenseColumns.some(column => column.name === "installment_start_month")) {
+    await db.exec("ALTER TABLE expenses ADD COLUMN installment_start_month TEXT");
+  }
+  if (!migratedExpenseColumns.some(column => column.name === "installment_start_number")) {
+    await db.exec("ALTER TABLE expenses ADD COLUMN installment_start_number INTEGER NOT NULL DEFAULT 1");
   }
 }
 

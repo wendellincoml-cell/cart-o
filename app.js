@@ -1,3 +1,6 @@
+import { parseCSV, parsePdfLines } from "./invoice-import.js";
+import { installmentForMonth } from "./expense-installments.js";
+
 let users = [];
 let cards = [];
 let categories = [];
@@ -130,21 +133,6 @@ const api = async (path, options = {}) => {
   if (!response.ok) throw new Error(body.error || "Não foi possível concluir a ação.");
   return body;
 };
-
-function installmentForMonth(expense, month) {
-  const startYear = Number(monthKey(expense.date).slice(0, 4));
-  const startMonth = Number(monthKey(expense.date).slice(5, 7));
-  const targetYear = Number(month.slice(0, 4));
-  const targetMonth = Number(month.slice(5, 7));
-  const index = (targetYear - startYear) * 12 + targetMonth - startMonth;
-  const count = Number(expense.installments || 1);
-  if (index < 0 || index >= count) return null;
-  const portion = Math.round((Number(expense.amount) / count + Number.EPSILON) * 100) / 100;
-  const amount = index === count - 1
-    ? Math.round((Number(expense.amount) - portion * (count - 1) + Number.EPSILON) * 100) / 100
-    : portion;
-  return { number: index + 1, count, amount };
-}
 
 const getMonthExpenses = month => expenses
   .map(expense => ({ expense, installment: installmentForMonth(expense, month) }))
@@ -612,6 +600,8 @@ function openExpenseCreate() {
   $("#expense-form [name=id]").value = "";
   $("#expense-modal-title").textContent = "Nova compra";
   $("#expense-submit").textContent = "Salvar compra";
+  $("#expense-amount-label").firstChild.textContent = "Valor total da compra";
+  $("#expense-installment-hint").textContent = "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
   $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
   open("#expense-modal");
 }
@@ -627,6 +617,12 @@ function openExpenseEdit(id) {
   $("#expense-form [name=category]").value = expense.categoryId || "";
   $("#expense-form [name=status]").value = expense.status || "planned";
   $("#expense-form [name=installments]").value = String(expense.installments || 1);
+  $("#expense-amount-label").firstChild.textContent = expense.amountIsInstallment
+    ? "Valor da parcela"
+    : "Valor total da compra";
+  $("#expense-installment-hint").textContent = expense.amountIsInstallment
+    ? "O valor lido da fatura permanece igual; a numeração segue até o total de parcelas."
+    : "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
   $("#expense-modal-title").textContent = "Editar compra";
   $("#expense-submit").textContent = "Salvar alterações";
   open("#expense-modal");
@@ -919,84 +915,15 @@ $("#budget-form").addEventListener("submit", async event => {
   } catch (error) { alert(error.message); }
 });
 
-function parseAmount(value) {
-  let text = String(value || "").replace(/[^\d,.-]/g, "");
-  if (text.includes(",")) text = text.replace(/\./g, "").replace(",", ".");
-  const amount = Number(text);
-  return Number.isFinite(amount) ? Math.abs(amount) : 0;
-}
-
-function normalizeDate(value) {
-  const text = String(value || "").trim();
-  const br = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
-  if (br) return `${br[3].length === 2 ? `20${br[3]}` : br[3]}-${br[2].padStart(2, "0")}-${br[1].padStart(2, "0")}`;
-  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : `${billMonth}-01`;
-}
-
-function parseInstallments(value) {
-  const match = String(value || "").match(/(\d+)\s*(?:\/|de)\s*(\d+)/i);
-  return match ? Number(match[2]) : 1;
-}
-
-function parseCSV(text) {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim());
-  if (lines.length < 2) return [];
-  const delimiter = (lines[0].match(/;/g) || []).length > (lines[0].match(/,/g) || []).length ? ";" : ",";
-  const split = line => {
-    const result = []; let value = ""; let quoted = false;
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      if (char === '"') {
-        if (quoted && line[i + 1] === '"') { value += '"'; i++; } else quoted = !quoted;
-      } else if (char === delimiter && !quoted) { result.push(value.trim()); value = ""; }
-      else value += char;
-    }
-    result.push(value.trim());
-    return result;
-  };
-  const header = split(lines[0]).map(value => value.toLowerCase());
-  const find = (columns, terms, fallback) => {
-    const index = header.findIndex(name => terms.some(term => name.includes(term)));
-    return index >= 0 ? columns[index] : columns[fallback];
-  };
-  return lines.slice(1).map(line => {
-    const columns = split(line);
-    const description = find(columns, ["descr", "estabele", "loja", "merchant", "compra", "lançamento"], 0);
-    const amount = find(columns, ["valor", "amount", "total"], 1);
-    const date = find(columns, ["data", "date"], 2);
-    const installments = find(columns, ["parcela", "installment"], -1);
-    return { description: description || "Compra importada", amount: parseAmount(amount), date: normalizeDate(date), installments: parseInstallments(installments), checked: true };
-  }).filter(row => row.amount > 0);
-}
-
-function parsePdfLines(lines) {
-  const rows = [];
-  for (const raw of lines) {
-    const line = raw.replace(/\s+/g, " ").trim();
-    const dateMatch = line.match(/(\d{2}[./-]\d{2}(?:[./-]\d{2,4})?)/);
-    const amountMatch = line.match(/-?\d{1,3}(?:\.\d{3})*,\d{2}|-?\d+\.\d{2}/g);
-    if (!dateMatch || !amountMatch?.length) continue;
-    const description = line.replace(dateMatch[0], "").replace(amountMatch[amountMatch.length - 1], "").replace(/\s+/g, " ").trim();
-    const amount = parseAmount(amountMatch[amountMatch.length - 1]);
-    if (description && amount > 0) rows.push({ description, amount, date: normalizeDate(dateMatch[0]), installments: parseInstallments(line), checked: true });
-  }
-  return rows;
-}
-
 function renderImportedRows() {
   const container = $("#import-list");
   $("#import-selected").disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
   if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>'; return; }
-  const selectedCount = importedRows.filter(row => row.checked).length;
-  const selectedTotal = importedRows.reduce((sum, row) =>
-    sum + (row.checked ? Math.round(Number(row.amount) * 100) : 0), 0
-  ) / 100;
-  container.innerHTML = `${importedRows.map((row, index) => `
+  container.innerHTML = importedRows.map((row, index) => `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
       <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
-    </div>`).join("")}
-    <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>`;
+    </div>`).join("");
   container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
     importedRows[Number(input.dataset.row)].checked = input.checked;
     renderImportedRows();
@@ -1010,7 +937,7 @@ $("#invoice-file").addEventListener("change", async event => {
   if (!file) return;
   $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
-    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text());
+    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text(), billMonth);
     else if (window.pdfjsLib) {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
       const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
@@ -1026,7 +953,7 @@ $("#invoice-file").addEventListener("change", async event => {
         }
         if (line) lines.push(line);
       }
-      importedRows = parsePdfLines(lines);
+      importedRows = parsePdfLines(lines, billMonth);
     } else throw new Error("Leitor de PDF indisponível.");
     $("#file-name").textContent = file.name;
     renderImportedRows();
@@ -1048,7 +975,7 @@ $("#import-selected").addEventListener("click", async () => {
   button.textContent = "Importando…";
   $("#import-loading").hidden = false;
   try {
-    await api("/api/expenses/import", {
+    const result = await api("/api/expenses/import", {
       method: "POST",
       body: JSON.stringify({
         cardId: $("#import-card").value,
@@ -1056,14 +983,21 @@ $("#import-selected").addEventListener("click", async () => {
           description: row.description,
           amount: row.amount,
           date: row.date,
-          installments: row.installments || 1
+          installments: row.installments || 1,
+          amountIsInstallment: true,
+          installmentNumber: row.installmentNumber || 1,
+          installmentStartMonth: billMonth
         }))
       })
     });
     importedRows = [];
     $("#invoice-file").value = "";
-    $("#file-name").textContent = "Compras importadas.";
-    $("#import-list").innerHTML = '<div class="empty">Importação concluída.</div>';
+    $("#file-name").textContent = result.alreadyTracked
+      ? `${result.imported} compras novas; ${result.alreadyTracked} parcelas já acompanhadas.`
+      : "Compras importadas.";
+    $("#import-list").innerHTML = result.alreadyTracked
+      ? `<div class="empty">${result.imported ? `${result.imported} novas compras foram registradas. ` : ""}${result.alreadyTracked} parcelas já estão registradas e continuam na sequência existente.</div>`
+      : '<div class="empty">Importação concluída.</div>';
     await refreshSession();
   } catch (error) {
     alert(error.message);
