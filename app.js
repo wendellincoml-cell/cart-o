@@ -8,7 +8,13 @@ import {
   summarizeOwners
 } from "./expense-dashboard.js";
 import { buildMonthlyReportCsv } from "./expense-report.js";
-import { getInstallmentShares, getUserExpenseAmount, splitAmountEqually } from "./expense-shares.js";
+import {
+  getExpenseListAmount,
+  getInstallmentShares,
+  getUserExpenseAmount,
+  splitAmountEqually,
+  sumExpenseListAmount
+} from "./expense-shares.js";
 
 let users = [];
 let familyMembers = [];
@@ -308,18 +314,18 @@ function updateExpenseSplitPanel() {
       : `Fica assim: ${sharesText}.`;
 }
 
-function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessage = "Nenhuma compra nesta fatura") {
+// contextUserId é a pessoa em contexto na lista (filtro por responsável do
+// admin ou o próprio usuário em "Minhas compras"): nesse caso, o valor de
+// cada linha e o total somam somente a parte dela nas compras divididas.
+// Sem pessoa em contexto, vale a parcela inteira (fatura/sem responsável).
+function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessage = "Nenhuma compra nesta fatura", contextUserId = null) {
   const element = $(`#${elementId}`);
+  const personContextId = elementId === "my-expenses-list" ? activeUser?.id : contextUserId;
   if (elementId === "all-expenses") {
-    const total = rows.reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0) / 100;
-    $("#expenses-total").textContent = money(total);
+    $("#expenses-total").textContent = money(sumExpenseListAmount(rows, personContextId));
     $("#expenses-visible-count").textContent = rows.length;
   } else if (elementId === "my-expenses-list") {
-    const totalCents = rows.reduce(
-      (sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100),
-      0
-    );
-    $("#my-expenses-total").textContent = money(totalCents / 100);
+    $("#my-expenses-total").textContent = money(sumExpenseListAmount(rows, personContextId));
     $("#my-expenses-visible-count").textContent = rows.length;
   }
   if (!rows.length) {
@@ -328,17 +334,28 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     if (elementId === "my-expenses-list") updateMyExpenseImageControls(0);
     return;
   }
-  element.innerHTML = rows.map(({ expense, installment }) => {
+  element.innerHTML = rows.map(row => {
+    const { expense, installment } = row;
     const user = getUser(expense.userId);
     const card = cards.find(item => item.id === expense.cardId) ||
       { name: expense.cardName || "Cartão da família", digits: "••••" };
     const status = expense.status === "paid" ? "Paga" : expense.status === "closed" ? "Fechada" : "Planejada";
-    const installmentText = installment.count > 1
-      ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
-      : `${status} · À vista`;
     const isAdmin = activeUser?.role === "admin";
     const shares = expense.shares || [];
     const isShared = shares.length > 0;
+    const displayAmount = getExpenseListAmount(row, personContextId);
+    const partLabel = isShared && personContextId
+      ? personContextId === activeUser?.id
+        ? "sua parte"
+        : `parte de ${getUser(personContextId)?.name || "Membro"}`
+      : "";
+    const installmentText = installment.count > 1
+      ? partLabel
+        ? `${installment.number}/${installment.count} · ${partLabel} da parcela`
+        : `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
+      : partLabel
+        ? `${status} · ${partLabel}`
+        : `${status} · À vista`;
     const isSharedOwner = shares.some(share => share.userId === activeUser?.id);
     const isUnassigned = expense.userId === null && !isShared;
     const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
@@ -365,12 +382,12 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     const ownerLabel = isShared
       ? isAdmin ? `Dividida entre ${shares.length} participantes` : "Dividida · sua parte"
       : user?.name || expense.userName || "Sem responsável";
-    const shareDetails = isShared
-      ? isAdmin
-        ? getInstallmentShares(expense, installment).map(share =>
-          `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
-        ).join(" · ")
-        : `Sua parte nesta parcela: ${money(getUserExpenseAmount({ expense, installment }, activeUser?.id))}`
+    // Para o admin, a composição da divisão continua visível; para o membro,
+    // o valor principal da linha já é a parte dele, sem repetir.
+    const shareDetails = isShared && isAdmin
+      ? getInstallmentShares(expense, installment).map(share =>
+        `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
+      ).join(" · ")
       : "";
     return `<div class="expense-item">
       ${selectionControl}
@@ -379,7 +396,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
         <small>${escapeHTML(ownerLabel)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
         ${shareDetails ? `<small>${isAdmin ? "Divisão desta parcela: " : ""}${shareDetails}</small>` : ""}
         ${ownerSelect}</div>
-      <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
+      <div class="expense-amount"><strong>${money(displayAmount)}</strong><small>${installmentText}</small>
         ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Editar detalhes" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
       </div>
     </div>`;
@@ -512,9 +529,9 @@ async function buildMyExpensesJpeg(rows) {
     context.fillStyle = "#686575";
     context.font = "17px Arial, sans-serif";
     const date = new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR");
-    const installmentLabel = installment.count > 1
+    const installmentLabel = (installment.count > 1
       ? ` · Parcela ${installment.number}/${installment.count}`
-      : "";
+      : "") + (expense.shares?.length ? " · sua parte" : "");
     context.fillText(fitCanvasText(context, `${getCard(expense.cardId).name} · ${date}${installmentLabel}`, 700), padding + 22, top + 64);
     context.fillStyle = "#2c2a35";
     context.font = "700 22px Arial, sans-serif";
@@ -600,7 +617,11 @@ function renderDashboard() {
       : selectionRows.filter(row => row.expense.shares?.length
         ? row.expense.shares.some(share => share.userId === effectiveOwnerFilterId)
         : row.expense.userId === effectiveOwnerFilterId);
-  const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
+  const visibleExpenseRows = filterExpenseRows(
+    ownerFilteredRows,
+    filters,
+    row => getExpenseListAmount(row, effectiveOwnerFilterId || null)
+  );
   const myExpenseRows = ownRows;
   renderExpenseContext(filters);
   const totalCents = isAdmin
@@ -720,7 +741,8 @@ function renderDashboard() {
     visibleExpenseRows.length !== ownerFilteredRows.length,
     isAdmin
       ? "Nenhuma compra nesta fatura"
-      : "Nenhuma compra aguardando identificação nesta fatura. Quando a fatura for importada, as compras sem dono aparecem aqui para você marcar as suas."
+      : "Nenhuma compra aguardando identificação nesta fatura. Quando a fatura for importada, as compras sem dono aparecem aqui para você marcar as suas.",
+    effectiveOwnerFilterId || null
   );
   renderExpenseList(
     "my-expenses-list",

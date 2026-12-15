@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { filterExpenseRows } from "../expense-filters.js";
+import { getExpenseListAmount } from "../expense-shares.js";
 
 const rows = [
   {
@@ -25,6 +26,34 @@ test("purchase filters combine name, installment amount, and inclusive date rang
     fromDate: "2026-12-18",
     toDate: "2026-12-18"
   }), [rows[1]]);
+});
+
+test("amount filters compare the person's share when a context amount is given", () => {
+  const sharedRow = {
+    expense: {
+      description: "Mercado dividido",
+      date: "2026-12-10",
+      userId: null,
+      shares: [
+        { userId: "user-a", amount: 50 },
+        { userId: "user-b", amount: 50 }
+      ]
+    },
+    installment: { amount: 100 }
+  };
+  const filters = {
+    name: "",
+    minimumAmount: "",
+    maximumAmount: "60",
+    fromDate: "",
+    toDate: ""
+  };
+  // Parcela inteira (100) estoura o máximo; a parte da pessoa (50) não.
+  assert.deepEqual(filterExpenseRows([sharedRow], filters), []);
+  assert.deepEqual(
+    filterExpenseRows([sharedRow], filters, row => getExpenseListAmount(row, "user-a")),
+    [sharedRow]
+  );
 });
 
 test("empty purchase filters preserve all rows", () => {
