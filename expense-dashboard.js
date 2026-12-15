@@ -42,7 +42,7 @@ export function summarizeOwners(rows, users) {
 }
 
 export function summarizeCards(rows, cards) {
-  return cards.map(card => {
+  const totals = cards.map(card => {
     const cardRows = rows.filter(row => row.expense.cardId === card.id);
     return {
       card,
@@ -50,6 +50,22 @@ export function summarizeCards(rows, cards) {
       total: cardRows.reduce((sum, row) => sum + row.installment.amount, 0)
     };
   });
+  // Participante de compra dividida pode não ter acesso ao cartão: a parte
+  // dele entra no resumo por cartão mesmo assim, só com o nome do cartão.
+  const knownCardIds = new Set(cards.map(card => card.id));
+  const extraByCardId = new Map();
+  for (const row of rows) {
+    if (knownCardIds.has(row.expense.cardId)) continue;
+    const extra = extraByCardId.get(row.expense.cardId) || {
+      card: { id: row.expense.cardId, name: row.expense.cardName || "Cartão da família", digits: "••••" },
+      count: 0,
+      total: 0
+    };
+    extra.count++;
+    extra.total += row.installment.amount;
+    extraByCardId.set(row.expense.cardId, extra);
+  }
+  return [...totals, ...extraByCardId.values()];
 }
 
 export function buildMonthlyReport(rows, users, cards) {

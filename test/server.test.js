@@ -96,7 +96,10 @@ test("members start without card access and administrators can grant access", as
 
   let session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   assert.deepEqual(session.cards, []);
-  assert.deepEqual(session.expenses, []);
+  // Sem cartão liberado, ela só enxerga a própria compra (com o nome do
+  // cartão) — nada de outras pessoas nem compras sem responsável.
+  assert.deepEqual(session.expenses.map(expense => [expense.id, expense.cardName]),
+    [["expense-2", "Nubank"]]);
 
   const invalid = await fetch(`${baseUrl}/api/users/user-ana`, {
     method: "PATCH",
@@ -629,8 +632,14 @@ test("administrator can grant multiple cards and revoke a member's access", asyn
   assert.equal(revoke.status, 200);
   session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   assert.deepEqual(session.cards.map(card => card.id), ["card-mercado"]);
-  assert.ok(session.expenses.every(expense => expense.cardId === "card-mercado"));
-  assert.ok(!session.expenses.some(expense => expense.cardId === "card-nubank"));
+  // Sem acesso ao cartão, a membro continua vendo as próprias compras e a
+  // própria parte nas divididas — mas nada de outras pessoas nem sem dono.
+  const nubankExpenses = session.expenses.filter(expense => expense.cardId === "card-nubank");
+  assert.ok(nubankExpenses.length > 0);
+  assert.ok(nubankExpenses.every(expense =>
+    expense.userId === "user-ana" || expense.shares?.some(share => share.userId === "user-ana")));
+  assert.ok(!session.expenses.some(expense => expense.id === "expense-1"));
+  assert.ok(!session.expenses.some(expense => expense.id === importedExpenseId));
 });
 
 test("member privacy: own, unassigned and own share only; admin unchanged", async () => {
@@ -673,8 +682,11 @@ test("member privacy: own, unassigned and own share only; admin unchanged", asyn
       new Set([ids.own, ids.unassigned, ids.shared]));
     const serialized = JSON.stringify(session);
     assert.ok(!serialized.includes("sigilosa"));
-    assert.ok(!serialized.includes("Carlos"));
-    assert.ok(!serialized.includes("user-carlos"));
+    assert.ok(!serialized.includes("carlos@familia.com"));
+    // Para o "Dividido por", o membro recebe só id + nome da família.
+    assert.ok(session.familyMembers.some(member => member.id === "user-carlos" && member.name === "Carlos"));
+    assert.ok(session.familyMembers.every(member =>
+      Object.keys(member).sort().join(",") === "id,name"));
     const shared = visible.find(expense => expense.id === ids.shared);
     assert.equal(shared.amount, 50);
     assert.deepEqual(shared.shares.map(share => [share.userId, share.amount]), [["user-ana", 50]]);
@@ -746,6 +758,219 @@ test("member privacy: own, unassigned and own share only; admin unchanged", asyn
     await db.run("DELETE FROM expenses WHERE card_id = ?", [cardId]);
     await db.run("DELETE FROM user_card_access WHERE card_id = ?", [cardId]);
     await db.run("DELETE FROM cards WHERE id = ?", [cardId]);
+  }
+});
+
+
+const loginAs = async email => {
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password: demoPassword })
+  });
+  assert.equal(login.status, 200);
+  return login.headers.get("set-cookie").split(";")[0];
+};
+
+test("admin can split a purchase among chosen participants without card access", async () => {
+  // Neste ponto a Ana só tem acesso ao card-mercado e o Carlos a nenhum:
+  // a compra é no card-nubank e os dois participam mesmo sem acesso a ele.
+  const description = `Dividido por escolhidos ${process.pid}`;
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+    body: JSON.stringify({
+      description,
+      amount: 10.01,
+      date: "2026-12-10",
+      cardId: "card-nubank",
+      installments: 1,
+      splitUserIds: ["user-carlos", "user-ana"]
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.equal(expense.userId, null);
+  assert.equal(expense.cardName, "Nubank");
+  assert.deepEqual(expense.shares.map(share => [share.userId, share.amount]),
+    [["user-ana", 5.01], ["user-carlos", 5]]);
+
+  try {
+    // Cada participante vê só a própria parte, com o nome do cartão, sem
+    // ganhar acesso ao cartão.
+    const anaSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } })
+      .then(response => response.json());
+    const anaExpense = anaSession.expenses.find(item => item.id === expense.id);
+    assert.equal(anaExpense.amount, 5.01);
+    assert.equal(anaExpense.cardName, "Nubank");
+    assert.deepEqual(anaExpense.shares.map(share => [share.userId, share.amount]), [["user-ana", 5.01]]);
+    assert.ok(!anaSession.cards.some(card => card.id === "card-nubank"));
+
+    const carlosCookie = await loginAs("carlos@familia.com");
+    const carlosSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: carlosCookie } })
+      .then(response => response.json());
+    const carlosExpense = carlosSession.expenses.find(item => item.id === expense.id);
+    assert.equal(carlosExpense.amount, 5);
+    assert.deepEqual(carlosExpense.shares.map(share => [share.userId, share.amount]), [["user-carlos", 5]]);
+    assert.ok(!carlosSession.cards.some(card => card.id === "card-nubank"));
+    assert.ok(carlosSession.familyMembers.every(member =>
+      Object.keys(member).sort().join(",") === "id,name"));
+
+    // Membro participante não troca os participantes nem redivide para todos.
+    for (const body of [
+      { splitUserIds: ["user-ana", "user-voce"] },
+      { splitAmongCardMembers: true },
+      { amount: 99 }
+    ]) {
+      const refused = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: memberCookie },
+        body: JSON.stringify(body)
+      });
+      assert.equal(refused.status, 403);
+    }
+    assert.deepEqual(
+      (await db.all("SELECT user_id, amount FROM expense_shares WHERE expense_id = ? ORDER BY user_id", [expense.id]))
+        .map(share => [share.user_id, share.amount]),
+      [["user-ana", 5.01], ["user-carlos", 5]]
+    );
+
+    // Admin troca os participantes; editar só o valor mantém a composição.
+    const edited = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ splitUserIds: ["user-voce", "user-ana"] })
+    });
+    assert.equal(edited.status, 200);
+    assert.deepEqual((await edited.json()).shares.map(share => [share.userId, share.amount]),
+      [["user-ana", 5.01], ["user-voce", 5]]);
+
+    const amountOnly = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ amount: 20 })
+    });
+    assert.equal(amountOnly.status, 200);
+    assert.deepEqual((await amountOnly.json()).shares.map(share => [share.userId, share.amount]),
+      [["user-ana", 10], ["user-voce", 10]]);
+
+    // Voltar para uma pessoa só remove a divisão.
+    const single = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ userId: "user-carlos" })
+    });
+    assert.equal(single.status, 200);
+    const singleBody = await single.json();
+    assert.equal(singleBody.userId, "user-carlos");
+    assert.deepEqual(singleBody.shares, []);
+  } finally {
+    await db.run("DELETE FROM expenses WHERE id = ?", [expense.id]);
+  }
+});
+
+test("split participant selection is validated on the server", async () => {
+  const otherFamily = await createStandaloneAccount({
+    name: "Outra Família",
+    email: `outra-${randomUUID().slice(0, 8)}@familia.com`,
+    password: "senha-da-outra-familia"
+  });
+  const description = `Divisão inválida ${process.pid}`;
+  const attempts = [
+    { splitUserIds: ["user-ana"] },
+    { splitUserIds: ["user-ana", "user-ana"] },
+    { splitUserIds: ["user-ana", otherFamily.userId] },
+    { splitUserIds: "user-ana" },
+    { splitUserIds: ["user-ana", "user-carlos"], splitAmongCardMembers: true },
+    { userId: "__split_selected__" },
+    { userId: "user-ana", splitUserIds: ["user-ana", "user-carlos"] }
+  ];
+  for (const attempt of attempts) {
+    const response = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        description,
+        amount: 30,
+        date: "2026-12-10",
+        cardId: "card-nubank",
+        installments: 1,
+        ...attempt
+      })
+    });
+    assert.equal(response.status, 400, JSON.stringify(attempt));
+  }
+  assert.equal(
+    (await db.get("SELECT COUNT(*) AS count FROM expenses WHERE description = ?", [description])).count,
+    0
+  );
+});
+
+test("member can create and claim purchases split among chosen participants", async () => {
+  const carlosCookie = await loginAs("carlos@familia.com");
+  const createdIds = [];
+  try {
+    // Ana (acesso ao card-mercado) divide só com o admin; o Carlos fica fora.
+    const created = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        description: `Dividido por da Ana ${process.pid}`,
+        amount: 90,
+        date: "2026-12-10",
+        cardId: "card-mercado",
+        installments: 1,
+        splitUserIds: ["user-ana", "user-voce"]
+      })
+    });
+    assert.equal(created.status, 201);
+    const createdBody = await created.json();
+    createdIds.push(createdBody.id);
+    // Resposta sanitizada: só a parte dela.
+    assert.equal(createdBody.amount, 45);
+    assert.deepEqual(createdBody.shares.map(share => [share.userId, share.amount]), [["user-ana", 45]]);
+    assert.deepEqual(
+      (await db.all("SELECT user_id, amount FROM expense_shares WHERE expense_id = ? ORDER BY user_id", [createdBody.id]))
+        .map(share => [share.user_id, share.amount]),
+      [["user-ana", 45], ["user-voce", 45]]
+    );
+    const carlosSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: carlosCookie } })
+      .then(response => response.json());
+    assert.ok(!carlosSession.expenses.some(item => item.id === createdBody.id));
+
+    // Reivindicar compra sem responsável já dividindo com quem ela escolher,
+    // inclusive participante sem acesso ao cartão.
+    const description = `Sem dono para dividir ${process.pid}`;
+    const imported = await fetch(`${baseUrl}/api/expenses/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        cardId: "card-mercado",
+        expenses: [{ description, amount: 30, date: "2026-12-10", installments: 1 }]
+      })
+    });
+    assert.equal(imported.status, 201);
+    const unassigned = await db.get("SELECT id FROM expenses WHERE description = ?", [description]);
+    createdIds.push(unassigned.id);
+
+    const claimed = await fetch(`${baseUrl}/api/expenses/${unassigned.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: memberCookie },
+      body: JSON.stringify({ splitUserIds: ["user-ana", "user-carlos"] })
+    });
+    assert.equal(claimed.status, 200);
+    const claimedBody = await claimed.json();
+    assert.equal(claimedBody.amount, 15);
+    assert.deepEqual(claimedBody.shares.map(share => [share.userId, share.amount]), [["user-ana", 15]]);
+
+    const carlosAfter = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: carlosCookie } })
+      .then(response => response.json());
+    const carlosExpense = carlosAfter.expenses.find(item => item.id === unassigned.id);
+    assert.equal(carlosExpense.amount, 15);
+    assert.equal(carlosExpense.cardName, "Mercado Pago");
+    assert.ok(!carlosAfter.cards.some(card => card.id === "card-mercado"));
+  } finally {
+    for (const id of createdIds) await db.run("DELETE FROM expenses WHERE id = ?", [id]);
   }
 });
 
@@ -956,7 +1181,10 @@ test("a standalone account can link by code and transfer its family data", async
   const body = await response.json();
   assert.equal(body.user.role, "member");
   assert.equal(body.canLinkInvitation, false);
-  assert.deepEqual(body.expenses, []);
+  // A compra própria transferida continua visível para o membro (só com o
+  // nome do cartão); nenhum cartão é liberado automaticamente.
+  assert.deepEqual(body.expenses.map(expense => [expense.description, expense.cardName]),
+    [["Compra antes do vínculo", "Cartão pessoal"]]);
   assert.deepEqual(body.cards, []);
   assert.ok(body.categories.some(category => category.name === "Alimentação"));
   const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(result => result.json());

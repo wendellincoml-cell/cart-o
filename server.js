@@ -201,6 +201,12 @@ const sanitizeExpenseForRequester = (expense, requester) => {
 };
 
 const familyStatement = async (familyId, requester) => {
+  // Para montar a lista de participantes do "Dividido por", o membro recebe
+  // apenas id + nome da família — nenhum valor, e-mail ou outro dado.
+  const familyMembers = await db.all(
+    "SELECT id, name FROM users WHERE family_id = ? ORDER BY name, id",
+    [familyId]
+  );
   const familyUsers = requester.role === "admin"
     ? await db.all("SELECT id, name, email, role, color, avatar FROM users WHERE family_id = ?", [familyId])
     : [publicUser(requester)];
@@ -238,30 +244,35 @@ const familyStatement = async (familyId, requester) => {
         SELECT expenses.id, expenses.description, expenses.amount,
                expenses.purchase_date AS date, expenses.user_id AS "userId",
                users.name AS "userName", expenses.card_id AS "cardId",
+               cards.name AS "cardName",
                expenses.category_id AS "categoryId", expenses.installments, expenses.status,
                expenses.amount_is_installment AS "amountIsInstallment",
                expenses.installment_start_month AS "installmentStartMonth",
                expenses.installment_start_number AS "installmentStartNumber"
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
+        JOIN cards ON cards.id = expenses.card_id
         WHERE expenses.family_id = ?
       `, [familyId])
     : await db.all(`
         SELECT expenses.id, expenses.description, expenses.amount,
                expenses.purchase_date AS date, expenses.user_id AS "userId",
                users.name AS "userName", expenses.card_id AS "cardId",
+               cards.name AS "cardName",
                expenses.category_id AS "categoryId", expenses.installments, expenses.status,
                expenses.amount_is_installment AS "amountIsInstallment",
                expenses.installment_start_month AS "installmentStartMonth",
                expenses.installment_start_number AS "installmentStartNumber"
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
+        JOIN cards ON cards.id = expenses.card_id
         WHERE expenses.family_id = ?
-          AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
           AND (
             expenses.user_id = ?
             OR (expenses.user_id IS NULL AND NOT EXISTS (
               SELECT 1 FROM expense_shares shares WHERE shares.expense_id = expenses.id
+            ) AND expenses.card_id IN (
+              SELECT card_id FROM user_card_access WHERE user_id = ?
             ))
             OR EXISTS (
               SELECT 1 FROM expense_shares shares
@@ -287,9 +298,8 @@ const familyStatement = async (familyId, requester) => {
         JOIN expenses ON expenses.id = shares.expense_id
         WHERE expenses.family_id = ?
           AND shares.user_id = ?
-          AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
         ORDER BY shares.expense_id, shares.user_id
-      `, [familyId, requester.id, requester.id]);
+      `, [familyId, requester.id]);
   const sharesByExpense = new Map();
   for (const share of shareRows) {
     const shares = sharesByExpense.get(share.expenseId) || [];
@@ -316,7 +326,7 @@ const familyStatement = async (familyId, requester) => {
         WHERE payments.family_id = ?
       `, [familyId])
     : [];
-  return { users, cards, categories, expenses: visibleExpenses, budgets, invoicePayments };
+  return { users, familyMembers, cards, categories, expenses: visibleExpenses, budgets, invoicePayments };
 };
 
 const hasCardAccess = async (user, cardId) => user.role === "admin" ||
@@ -336,6 +346,29 @@ const getAuthorizedCardUserIds = async (tx, familyId, cardId) => (await tx.all(`
   ORDER BY users.id
 `, [familyId, cardId])).map(user => user.id);
 
+// "Dividido por": valida a lista de participantes escolhida no formulário.
+// Exige pelo menos duas pessoas, sem repetidos e todas da mesma família —
+// participantes não precisam ter acesso ao cartão da compra.
+const parseSplitUserIds = async (familyId, value) => {
+  if (value === undefined) return { userIds: null };
+  if (!Array.isArray(value) || value.some(userId => typeof userId !== "string" || !userId.trim())) {
+    return { error: "Escolha quem participará da divisão." };
+  }
+  const userIds = value.map(userId => userId.trim());
+  if (new Set(userIds).size !== userIds.length) {
+    return { error: "A divisão tem participantes repetidos. Confira a lista e tente de novo." };
+  }
+  if (userIds.length < 2) {
+    return { error: "Escolha pelo menos duas pessoas para dividir a compra." };
+  }
+  for (const userId of userIds) {
+    if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, familyId])) {
+      return { error: "Um dos participantes da divisão é inválido." };
+    }
+  }
+  return { userIds: [...userIds].sort() };
+};
+
 const saveExpenseShares = async (tx, expenseId, amount, userIds) => {
   const shares = splitAmountEqually(amount, userIds);
   await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expenseId]);
@@ -352,9 +385,11 @@ const getExpenseWithShares = async (tx, expenseId, requester) => {
   const expense = await tx.get(`
     SELECT expenses.id, expenses.description, expenses.amount,
            expenses.purchase_date AS date, expenses.user_id AS "userId",
-           expenses.card_id AS "cardId", expenses.category_id AS "categoryId",
+           expenses.card_id AS "cardId", cards.name AS "cardName",
+           expenses.category_id AS "categoryId",
            expenses.installments, expenses.status
     FROM expenses
+    JOIN cards ON cards.id = expenses.card_id
     WHERE expenses.id = ?
   `, [expenseId]);
   if (!expense) return undefined;
@@ -916,7 +951,19 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   const amount = Number(req.body.amount);
   const date = String(req.body.date || "");
   const splitAmongCardMembers = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
-  const userId = splitAmongCardMembers
+  const splitSelection = await parseSplitUserIds(req.user.family_id, req.body.splitUserIds);
+  if (splitSelection.error) return res.status(400).json({ error: splitSelection.error });
+  const splitUserIds = splitSelection.userIds;
+  if (splitAmongCardMembers && splitUserIds) {
+    return res.status(400).json({ error: "Escolha “Dividir para todos” ou os participantes do “Dividido por”, não os dois." });
+  }
+  if (req.body.userId === "__split_selected__" && !splitUserIds) {
+    return res.status(400).json({ error: "Escolha quem participará da divisão." });
+  }
+  if (splitUserIds && req.body.userId && req.body.userId !== "__split_selected__") {
+    return res.status(400).json({ error: "Compra dividida não tem um único responsável. Confira a divisão e tente de novo." });
+  }
+  const userId = splitAmongCardMembers || splitUserIds
     ? null
     : req.user.role === "admin"
       ? req.body.userId === undefined
@@ -941,7 +988,8 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
     categoryId: req.body.categoryId || null,
     installments: Number(req.body.installments) || 1,
     status: req.body.status || "planned",
-    splitAmongCardMembers
+    splitAmongCardMembers,
+    splitUserIds
   };
   const response = await runIdempotentRequest(req, "expense.create", expenseData, async tx => {
     const id = crypto.randomUUID();
@@ -956,6 +1004,8 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
     if (expenseData.splitAmongCardMembers) {
       const authorizedUserIds = await getAuthorizedCardUserIds(tx, req.user.family_id, expenseData.cardId);
       await saveExpenseShares(tx, id, expenseData.amount, authorizedUserIds);
+    } else if (expenseData.splitUserIds) {
+      await saveExpenseShares(tx, id, expenseData.amount, expenseData.splitUserIds);
     }
     return {
       status: 201,
@@ -1067,22 +1117,45 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
 app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
-  if (!await hasCardAccess(req.user, expense.card_id)) return res.status(404).json({ error: "Compra não encontrada." });
   const currentShares = await db.all(
     "SELECT user_id AS \"userId\" FROM expense_shares WHERE expense_id = ? ORDER BY user_id",
     [expense.id]
   );
   const currentlyShared = currentShares.length > 0;
+  const isParticipant = currentShares.some(share => share.userId === req.user.id);
+  const hasAccessToCurrentCard = await hasCardAccess(req.user, expense.card_id);
+  // Participante de compra dividida (ou dono) enxerga a própria parte mesmo
+  // sem acesso ao cartão; compra sem responsável continua exigindo acesso.
+  if (!hasAccessToCurrentCard && !isParticipant && expense.user_id !== req.user.id) {
+    return res.status(404).json({ error: "Compra não encontrada." });
+  }
+  const splitAmongCardMembers = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
+  const splitSelection = await parseSplitUserIds(req.user.family_id, req.body.splitUserIds);
+  if (splitSelection.error) return res.status(400).json({ error: splitSelection.error });
+  const splitUserIds = splitSelection.userIds;
+  if (splitAmongCardMembers && splitUserIds) {
+    return res.status(400).json({ error: "Escolha “Dividir para todos” ou os participantes do “Dividido por”, não os dois." });
+  }
+  if (req.body.userId === "__split_selected__" && !splitUserIds) {
+    return res.status(400).json({ error: "Escolha quem participará da divisão." });
+  }
+  if (splitUserIds && req.body.userId && req.body.userId !== "__split_selected__") {
+    return res.status(400).json({ error: "Compra dividida não tem um único responsável. Confira a divisão e tente de novo." });
+  }
   if (req.user.role !== "admin") {
     const canEdit = currentlyShared
-      ? currentShares.some(share => share.userId === req.user.id)
-      : expense.user_id === null || expense.user_id === req.user.id;
+      ? isParticipant
+      : expense.user_id === req.user.id || (expense.user_id === null && hasAccessToCurrentCard);
     if (!canEdit) return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
     if (currentlyShared) {
-      // O membro só enxerga a própria parte; editar valor/descrição/etc.
-      // corromperia a compra inteira. Ele pode selecionar só para si ou
-      // manter a divisão — o restante é com o administrador.
-      const changesSharedFields =
+      // O membro só enxerga a própria parte; editar valor/descrição/etc. ou
+      // trocar os participantes corromperia a compra inteira. Ele pode
+      // selecionar só para si ou manter a divisão — o restante é com o
+      // administrador.
+      const changesDivision = splitAmongCardMembers ||
+        (splitUserIds !== null &&
+          JSON.stringify(splitUserIds) !== JSON.stringify(currentShares.map(share => share.userId)));
+      const changesSharedFields = changesDivision ||
         (req.body.description !== undefined && String(req.body.description).trim() !== expense.description) ||
         (req.body.amount !== undefined && Number(req.body.amount) !== Number(expense.amount)) ||
         (req.body.date !== undefined && req.body.date !== expense.purchase_date) ||
@@ -1096,8 +1169,8 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
     }
   }
   const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
-  const requestedSplit = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
-  const shouldBeShared = requestedSplit || (currentlyShared && req.body.userId === undefined);
+  const shouldBeShared = splitAmongCardMembers || splitUserIds !== null ||
+    (currentlyShared && req.body.userId === undefined);
   const userId = shouldBeShared
     ? null
     : req.user.role === "admin"
@@ -1115,7 +1188,11 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) {
     return res.status(400).json({ error: "Cartão inválido." });
   }
-  if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
+  // Manter o mesmo cartão não exige acesso (participante/dono sem acesso);
+  // trocar de cartão exige acesso ao cartão de destino.
+  if (cardId !== expense.card_id && !await hasCardAccess(req.user, cardId)) {
+    return res.status(403).json({ error: "Você não tem acesso a este cartão." });
+  }
   await db.transaction(async tx => {
     await tx.run(`
       UPDATE expenses
@@ -1124,9 +1201,13 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       WHERE id = ?
     `, [description, amount, purchaseDate, userId, cardId, categoryId, installments, status, expense.id]);
     if (shouldBeShared) {
-      const shareUserIds = requestedSplit || cardId !== expense.card_id
-        ? await getAuthorizedCardUserIds(tx, req.user.family_id, cardId)
-        : currentShares.map(share => share.userId);
+      // Participantes escolhidos valem como enviados; "Dividir para todos"
+      // reparte entre quem tem acesso ao cartão; sem pedido novo de divisão,
+      // os participantes atuais são mantidos (inclusive ao trocar de cartão).
+      const shareUserIds = splitUserIds ||
+        (splitAmongCardMembers
+          ? await getAuthorizedCardUserIds(tx, req.user.family_id, cardId)
+          : currentShares.map(share => share.userId));
       await saveExpenseShares(tx, expense.id, amount, shareUserIds);
     } else if (currentlyShared) {
       await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expense.id]);
@@ -1197,7 +1278,9 @@ app.post("/api/expenses/bulk-delete", requireAuth, async (req, res) => {
 app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
-  if (!await hasCardAccess(req.user, expense.card_id)) return res.status(404).json({ error: "Compra não encontrada." });
+  if (expense.user_id !== req.user.id && !await hasCardAccess(req.user, expense.card_id)) {
+    return res.status(404).json({ error: "Compra não encontrada." });
+  }
   if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
     return res.status(403).json({ error: "Você só pode excluir suas próprias compras." });
   }
