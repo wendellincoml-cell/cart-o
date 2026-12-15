@@ -9,12 +9,12 @@ async function loginAsAdmin(page) {
   await expect(page.locator("#dashboard")).toHaveClass(/active/);
 }
 
-async function createExpense(page, description) {
+async function createExpense(page, description, ownerId = "user-ana") {
   await page.locator("#open-expense").click();
   await page.locator('#expense-form [name="description"]').fill(description);
   await page.locator('#expense-form [name="amount"]').fill("137.25");
   await page.locator('#expense-form [name="date"]').fill(new Date().toISOString().slice(0, 10));
-  await page.locator('#expense-form [name="user"]').selectOption("user-ana");
+  await page.locator('#expense-form [name="user"]').selectOption(ownerId);
   await page.locator('#expense-form [name="card"]').selectOption("card-nubank");
   await page.locator('#expense-form [name="installments"]').selectOption("1");
 }
@@ -66,4 +66,16 @@ test("repeated form submission sends only one create request", async ({ page }) 
   });
   await expect(page.locator("#expense-modal")).not.toBeVisible();
   expect(createRequests).toBe(1);
+});
+
+test("my purchases shows the total assigned to the signed-in user", async ({ page }) => {
+  await loginAsAdmin(page);
+  await createExpense(page, `Minha compra ${Date.now()}`, "user-voce");
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+  await page.locator('[data-page="expenses"]').click();
+  await page.locator('[data-expense-subpage="mine"]').click();
+
+  await expect(page.locator("#my-expenses-list")).toContainText("Minha compra");
+  await expect(page.locator("#my-expenses-total")).toHaveText("R$ 137,25");
 });

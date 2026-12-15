@@ -242,6 +242,13 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     const total = rows.reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0) / 100;
     $("#expenses-total").textContent = money(total);
     $("#expenses-visible-count").textContent = rows.length;
+  } else if (elementId === "my-expenses-list") {
+    const totalCents = rows.reduce(
+      (sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100),
+      0
+    );
+    $("#my-expenses-total").textContent = money(totalCents / 100);
+    $("#my-expenses-visible-count").textContent = rows.length;
   }
   if (!rows.length) {
     element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : emptyMessage}</div>`;
