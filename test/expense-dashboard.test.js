@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildMonthlyReport,
   getDashboardRows,
+  summarizeCards,
   summarizeOwners
 } from "../expense-dashboard.js";
 import { buildMonthlyReportCsv } from "../expense-report.js";
@@ -84,5 +85,21 @@ test("member report from sanitized rows totals only the member share", () => {
   assert.deepEqual(report.cards.map(row => [row.card.name, row.count, row.total]), [
     ["Cartão um", 2, 130],
     ["Cartão dois", 0, 0]
+  ]);
+});
+
+test("card summary includes a share on a card the member cannot access", () => {
+  const rows = getDashboardRows([
+    {
+      id: "shared-elsewhere", description: "Dividida", date: "2026-02-04", amount: 50,
+      installments: 1, userId: null, cardId: "card-hidden", cardName: "Cartão do admin",
+      shares: [{ userId: "user-ana", userName: "Ana", amount: 50 }]
+    }
+  ], "2026-02");
+  const totals = summarizeCards(rows, cards);
+  assert.deepEqual(totals.map(row => [row.card.name, row.count, row.total]), [
+    ["Cartão um", 0, 0],
+    ["Cartão dois", 0, 0],
+    ["Cartão do admin", 1, 50]
   ]);
 });

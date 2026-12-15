@@ -8,9 +8,16 @@ import {
   summarizeOwners
 } from "./expense-dashboard.js";
 import { buildMonthlyReportCsv } from "./expense-report.js";
-import { getInstallmentShares, getUserExpenseAmount } from "./expense-shares.js";
+import {
+  getExpenseListAmount,
+  getInstallmentShares,
+  getUserExpenseAmount,
+  splitAmountEqually,
+  sumExpenseListAmount
+} from "./expense-shares.js";
 
 let users = [];
+let familyMembers = [];
 let cards = [];
 let categories = [];
 let expenses = [];
@@ -145,7 +152,8 @@ function showToast(message) {
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
 const getUser = id => users.find(user => user.id === id);
-const getCard = id => cards.find(card => card.id === id) || { name: "Cartão", digits: "0000" };
+const getCard = id => cards.find(card => card.id === id) ||
+  { name: expenses.find(expense => expense.cardId === id)?.cardName || "Cartão da família", digits: "••••" };
 const getInvoicePayment = (cardId, month) =>
   invoicePayments.find(payment => payment.cardId === cardId && payment.invoiceMonth === month);
 const api = async (path, options = {}) => {
@@ -209,6 +217,7 @@ function applySession(data) {
   activeUser = data.user;
   canLinkInvitation = Boolean(data.canLinkInvitation);
   users = data.users || [];
+  familyMembers = data.familyMembers || users.map(user => ({ id: user.id, name: user.name }));
   cards = data.cards || [];
   categories = data.categories || [];
   expenses = data.expenses || [];
@@ -226,7 +235,8 @@ function applySession(data) {
 function renderOptions() {
   $("#expense-user").innerHTML = `${activeUser?.role === "admin" ? '<option value="">Sem responsável</option>' : ""}` + users.map(user =>
     `<option value="${escapeHTML(user.id)}" ${user.id === activeUser?.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`
-  ).join("") + '<option value="__split__">Dividir para todos</option>';
+  ).join("") + '<option value="__split__">Dividir para todos</option>' +
+    '<option value="__split_selected__">Dividido por…</option>';
   $("#expense-card").innerHTML = cards.map(card =>
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
   ).join("");
@@ -236,10 +246,18 @@ function renderOptions() {
   $("#expense-category").innerHTML = `<option value="">Sem categoria</option>` + categories.map(category =>
     `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
   ).join("");
+  const referencedCards = [...new Map(expenses
+    .filter(expense => !cards.some(card => card.id === expense.cardId))
+    .map(expense => [expense.cardId, expense.cardName || "Cartão da família"])).entries()];
   $("#dashboard-card").innerHTML = `<option value="all">Todos os cartões</option>` + cards.map(card =>
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
+  ).join("") + referencedCards.map(([cardId, cardName]) =>
+    `<option value="${escapeHTML(cardId)}">${escapeHTML(cardName)}</option>`
   ).join("");
-  $("#dashboard-card").value = cards.some(card => card.id === dashboardCardId) ? dashboardCardId : "all";
+  $("#dashboard-card").value =
+    cards.some(card => card.id === dashboardCardId) || referencedCards.some(([cardId]) => cardId === dashboardCardId)
+      ? dashboardCardId
+      : "all";
   $("#expense-filter-owner").innerHTML =
     '<option value="__all__">Todos os responsáveis</option><option value="">Sem responsável</option>' +
     users.map(user => `<option value="${escapeHTML(user.id)}">${escapeHTML(user.name)}</option>`).join("");
@@ -252,18 +270,62 @@ function renderOptions() {
   ).join("");
 }
 
-function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessage = "Nenhuma compra nesta fatura") {
+function selectedSplitUserIds() {
+  return [...document.querySelectorAll('#expense-split-participants input[name="splitUser"]:checked')]
+    .map(input => input.value);
+}
+
+function renderSplitParticipants(selectedIds = []) {
+  const selected = new Set(selectedIds);
+  $("#expense-split-participants").innerHTML = familyMembers.map(member => `
+    <label class="split-participant">
+      <input type="checkbox" name="splitUser" value="${escapeHTML(member.id)}" ${selected.has(member.id) ? "checked" : ""} />
+      <span>${escapeHTML(member.name)}${member.id === activeUser?.id ? " (você)" : ""}</span>
+    </label>`).join("");
+  updateExpenseSplitPanel();
+}
+
+function updateExpenseSplitPanel() {
+  const panel = $("#expense-split-panel");
+  const isSplitSelected = $("#expense-user").value === "__split_selected__";
+  panel.hidden = !isSplitSelected;
+  if (!isSplitSelected) return;
+  const preview = $("#expense-split-preview");
+  const participantIds = selectedSplitUserIds();
+  if (participantIds.length < 2) {
+    preview.textContent = "Marque pelo menos duas pessoas para dividir a compra igualmente entre elas.";
+    return;
+  }
+  const amount = Number($('#expense-form [name="amount"]').value);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    preview.textContent = `Divisão igual entre ${participantIds.length} pessoas. Informe o valor para ver quanto fica para cada um.`;
+    return;
+  }
+  const nameById = new Map(familyMembers.map(member => [member.id, member.name]));
+  const sharesText = splitAmountEqually(amount, participantIds)
+    .map(share => `${nameById.get(share.userId) || "Membro"}: ${money(share.amount)}`)
+    .join(" · ");
+  const installments = Number($('#expense-form [name="installments"]').value) || 1;
+  const amountIsInstallment = $("#expense-form").dataset.amountIsInstallment === "true";
+  preview.textContent = amountIsInstallment
+    ? `Em cada parcela: ${sharesText}.`
+    : installments > 1
+      ? `No total da compra: ${sharesText}. Cada parcela também é dividida igualmente.`
+      : `Fica assim: ${sharesText}.`;
+}
+
+// contextUserId é a pessoa em contexto na lista (filtro por responsável do
+// admin ou o próprio usuário em "Minhas compras"): nesse caso, o valor de
+// cada linha e o total somam somente a parte dela nas compras divididas.
+// Sem pessoa em contexto, vale a parcela inteira (fatura/sem responsável).
+function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessage = "Nenhuma compra nesta fatura", contextUserId = null) {
   const element = $(`#${elementId}`);
+  const personContextId = elementId === "my-expenses-list" ? activeUser?.id : contextUserId;
   if (elementId === "all-expenses") {
-    const total = rows.reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0) / 100;
-    $("#expenses-total").textContent = money(total);
+    $("#expenses-total").textContent = money(sumExpenseListAmount(rows, personContextId));
     $("#expenses-visible-count").textContent = rows.length;
   } else if (elementId === "my-expenses-list") {
-    const totalCents = rows.reduce(
-      (sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100),
-      0
-    );
-    $("#my-expenses-total").textContent = money(totalCents / 100);
+    $("#my-expenses-total").textContent = money(sumExpenseListAmount(rows, personContextId));
     $("#my-expenses-visible-count").textContent = rows.length;
   }
   if (!rows.length) {
@@ -272,16 +334,28 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     if (elementId === "my-expenses-list") updateMyExpenseImageControls(0);
     return;
   }
-  element.innerHTML = rows.map(({ expense, installment }) => {
+  element.innerHTML = rows.map(row => {
+    const { expense, installment } = row;
     const user = getUser(expense.userId);
-    const card = getCard(expense.cardId);
+    const card = cards.find(item => item.id === expense.cardId) ||
+      { name: expense.cardName || "Cartão da família", digits: "••••" };
     const status = expense.status === "paid" ? "Paga" : expense.status === "closed" ? "Fechada" : "Planejada";
-    const installmentText = installment.count > 1
-      ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
-      : `${status} · À vista`;
     const isAdmin = activeUser?.role === "admin";
     const shares = expense.shares || [];
     const isShared = shares.length > 0;
+    const displayAmount = getExpenseListAmount(row, personContextId);
+    const partLabel = isShared && personContextId
+      ? personContextId === activeUser?.id
+        ? "sua parte"
+        : `parte de ${getUser(personContextId)?.name || "Membro"}`
+      : "";
+    const installmentText = installment.count > 1
+      ? partLabel
+        ? `${installment.number}/${installment.count} · ${partLabel} da parcela`
+        : `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
+      : partLabel
+        ? `${status} · ${partLabel}`
+        : `${status} · À vista`;
     const isSharedOwner = shares.some(share => share.userId === activeUser?.id);
     const isUnassigned = expense.userId === null && !isShared;
     const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
@@ -292,26 +366,28 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       : "";
     const ownerSelect = isAdmin
       ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
+          ${isShared ? `<option value="__shared__" selected>Dividido entre ${shares.length} participantes</option>` : ""}
           <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
           ${users.map(member => `<option value="${escapeHTML(member.id)}" ${member.id === expense.userId ? "selected" : ""}>${escapeHTML(member.name)}</option>`).join("")}
-          <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? `Dividido para todos (${shares.length})` : "Dividir para todos"}</option>
+          <option value="__split__">Dividir para todos</option>
+          <option value="__split_selected__">Dividido por…</option>
         </select>`
       : isUnassigned || isSharedOwner
         ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Selecionar responsável por ${escapeHTML(expense.description)}">
-            ${isUnassigned ? '<option value="" selected>Sem responsável</option>' : ""}
+            ${isShared ? '<option value="__shared__" selected>Dividido · sua parte</option>' : '<option value="" selected>Sem responsável</option>'}
             <option value="${escapeHTML(activeUser.id)}">${isShared ? "Ficar só comigo" : "É minha"}</option>
-            <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? "Dividido para todos" : "Dividir para todos"}</option>
+            ${isShared ? "" : '<option value="__split__">Dividir para todos</option><option value="__split_selected__">Dividido por…</option>'}
           </select>`
         : "";
     const ownerLabel = isShared
-      ? isAdmin ? `Dividida entre ${shares.length} usuários` : "Dividida · sua parte"
+      ? isAdmin ? `Dividida entre ${shares.length} participantes` : "Dividida · sua parte"
       : user?.name || expense.userName || "Sem responsável";
-    const shareDetails = isShared
-      ? isAdmin
-        ? getInstallmentShares(expense, installment).map(share =>
-          `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
-        ).join(" · ")
-        : `Sua parte nesta parcela: ${money(getUserExpenseAmount({ expense, installment }, activeUser?.id))}`
+    // Para o admin, a composição da divisão continua visível; para o membro,
+    // o valor principal da linha já é a parte dele, sem repetir.
+    const shareDetails = isShared && isAdmin
+      ? getInstallmentShares(expense, installment).map(share =>
+        `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
+      ).join(" · ")
       : "";
     return `<div class="expense-item">
       ${selectionControl}
@@ -320,7 +396,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
         <small>${escapeHTML(ownerLabel)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
         ${shareDetails ? `<small>${isAdmin ? "Divisão desta parcela: " : ""}${shareDetails}</small>` : ""}
         ${ownerSelect}</div>
-      <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
+      <div class="expense-amount"><strong>${money(displayAmount)}</strong><small>${installmentText}</small>
         ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Editar detalhes" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
       </div>
     </div>`;
@@ -453,9 +529,9 @@ async function buildMyExpensesJpeg(rows) {
     context.fillStyle = "#686575";
     context.font = "17px Arial, sans-serif";
     const date = new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR");
-    const installmentLabel = installment.count > 1
+    const installmentLabel = (installment.count > 1
       ? ` · Parcela ${installment.number}/${installment.count}`
-      : "";
+      : "") + (expense.shares?.length ? " · sua parte" : "");
     context.fillText(fitCanvasText(context, `${getCard(expense.cardId).name} · ${date}${installmentLabel}`, 700), padding + 22, top + 64);
     context.fillStyle = "#2c2a35";
     context.font = "700 22px Arial, sans-serif";
@@ -541,7 +617,11 @@ function renderDashboard() {
       : selectionRows.filter(row => row.expense.shares?.length
         ? row.expense.shares.some(share => share.userId === effectiveOwnerFilterId)
         : row.expense.userId === effectiveOwnerFilterId);
-  const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
+  const visibleExpenseRows = filterExpenseRows(
+    ownerFilteredRows,
+    filters,
+    row => getExpenseListAmount(row, effectiveOwnerFilterId || null)
+  );
   const myExpenseRows = ownRows;
   renderExpenseContext(filters);
   const totalCents = isAdmin
@@ -573,7 +653,9 @@ function renderDashboard() {
   if (!isAdmin && cards.length === 0) {
     callout.hidden = false;
     $("#member-callout-title").textContent = "Você ainda não tem cartão liberado";
-    $("#member-callout-text").textContent = "Peça ao administrador para liberar um cartão para você. Depois disso, suas compras aparecem aqui.";
+    $("#member-callout-text").textContent = ownMonthRows.length
+      ? "Sua parte nas compras divididas já aparece aqui. Peça ao administrador para liberar um cartão para você identificar e lançar compras."
+      : "Peça ao administrador para liberar um cartão para você. Depois disso, suas compras aparecem aqui.";
     $("#member-callout-action").hidden = true;
   } else if (!isAdmin && unassignedCount > 0) {
     callout.hidden = false;
@@ -659,7 +741,8 @@ function renderDashboard() {
     visibleExpenseRows.length !== ownerFilteredRows.length,
     isAdmin
       ? "Nenhuma compra nesta fatura"
-      : "Nenhuma compra aguardando identificação nesta fatura. Quando a fatura for importada, as compras sem dono aparecem aqui para você marcar as suas."
+      : "Nenhuma compra aguardando identificação nesta fatura. Quando a fatura for importada, as compras sem dono aparecem aqui para você marcar as suas.",
+    effectiveOwnerFilterId || null
   );
   renderExpenseList(
     "my-expenses-list",
@@ -1054,7 +1137,10 @@ function openExpenseCreate() {
       : "Você ainda não tem acesso a nenhum cartão. Peça ao administrador para liberar um cartão.");
     return;
   }
+  document.querySelectorAll('#expense-card option[data-temporary-card="true"]')
+    .forEach(option => option.remove());
   $("#expense-form").reset();
+  $("#expense-form").dataset.amountIsInstallment = "false";
   $("#expense-form [name=id]").value = "";
   $("#expense-modal-title").textContent = "Nova compra";
   $("#expense-submit").textContent = "Salvar compra";
@@ -1063,18 +1149,40 @@ function openExpenseCreate() {
   $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
   const userHint = $("#expense-user-hint");
   userHint.hidden = activeUser?.role === "admin";
-  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte o valor entre quem tem acesso a este cartão.";
+  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte entre quem tem acesso a este cartão; em “Dividido por…” você escolhe quem participará.";
+  renderSplitParticipants(activeUser ? [activeUser.id] : []);
   open("#expense-modal");
 }
-function openExpenseEdit(id) {
+function openExpenseEdit(id, { splitSelected = false } = {}) {
   const expense = expenses.find(item => item.id === id);
   if (!expense) return;
   $("#expense-form [name=id]").value = expense.id;
   $("#expense-form [name=description]").value = expense.description;
   $("#expense-form [name=amount]").value = expense.amount;
   $("#expense-form [name=date]").value = expense.date;
-  $("#expense-form [name=user]").value = expense.shares?.length ? "__split__" : expense.userId || "";
-  $("#expense-form [name=card]").value = expense.cardId;
+  $("#expense-form").dataset.amountIsInstallment = String(Boolean(expense.amountIsInstallment));
+  const isShared = Boolean(expense.shares?.length);
+  const isAdmin = activeUser?.role === "admin";
+  if (splitSelected || (isShared && isAdmin)) {
+    $("#expense-form [name=user]").value = "__split_selected__";
+    renderSplitParticipants(isShared && isAdmin
+      ? expense.shares.map(share => share.userId)
+      : activeUser ? [activeUser.id] : []);
+  } else {
+    $("#expense-form [name=user]").value = isShared ? "__split__" : expense.userId || "";
+    renderSplitParticipants(activeUser ? [activeUser.id] : []);
+  }
+  const cardSelect = $("#expense-form [name=card]");
+  if (![...cardSelect.options].some(option => option.value === expense.cardId)) {
+    // Compra própria/dividida em cartão sem acesso liberado: mostra o nome
+    // do cartão sem liberar o cartão para novos lançamentos.
+    const option = document.createElement("option");
+    option.value = expense.cardId;
+    option.dataset.temporaryCard = "true";
+    option.textContent = expense.cardName || "Cartão da família";
+    cardSelect.append(option);
+  }
+  cardSelect.value = expense.cardId;
   $("#expense-form [name=category]").value = expense.categoryId || "";
   $("#expense-form [name=status]").value = expense.status || "planned";
   $("#expense-form [name=installments]").value = String(expense.installments || 1);
@@ -1088,7 +1196,7 @@ function openExpenseEdit(id) {
   $("#expense-submit").textContent = "Salvar alterações";
   const userHint = $("#expense-user-hint");
   userHint.hidden = activeUser?.role === "admin";
-  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte o valor entre quem tem acesso a este cartão.";
+  userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte entre quem tem acesso a este cartão; em “Dividido por…” você escolhe quem participará.";
   open("#expense-modal");
 }
 async function deleteExpense(id) {
@@ -1103,9 +1211,15 @@ async function updateExpenseOwner(select) {
   if (!expense) return;
   const previousUserId = expense.userId;
   const isCurrentlyShared = Boolean(expense.shares?.length);
+  if (select.value === "__shared__") return;
+  if (select.value === "__split_selected__") {
+    select.value = isCurrentlyShared ? "__shared__" : previousUserId || "";
+    openExpenseEdit(expense.id, { splitSelected: true });
+    return;
+  }
   const splitAmongCardMembers = select.value === "__split__";
   const userId = select.value || null;
-  if ((splitAmongCardMembers && isCurrentlyShared) || (!isCurrentlyShared && userId === previousUserId)) return;
+  if (!isCurrentlyShared && userId === previousUserId) return;
   select.disabled = true;
   let saved = false;
   try {
@@ -1119,13 +1233,17 @@ async function updateExpenseOwner(select) {
       ? "Compra dividida entre quem tem acesso ao cartão."
       : userId ? "Compra marcada como sua." : "Compra sem responsável.");
   } catch (error) {
-    if (!saved && select.isConnected) select.value = isCurrentlyShared ? "__split__" : previousUserId || "";
+    if (!saved && select.isConnected) select.value = isCurrentlyShared ? "__shared__" : previousUserId || "";
     alert(saved ? `A compra foi salva, mas a lista não pôde ser atualizada: ${error.message}` : error.message);
   } finally {
     if (select.isConnected) select.disabled = false;
   }
 }
 $("#open-expense").addEventListener("click", openExpenseCreate);
+$("#expense-user").addEventListener("change", updateExpenseSplitPanel);
+$('#expense-form [name="amount"]').addEventListener("input", updateExpenseSplitPanel);
+$('#expense-form [name="installments"]').addEventListener("change", updateExpenseSplitPanel);
+$("#expense-split-participants").addEventListener("change", updateExpenseSplitPanel);
 function openCardCreate() {
   $("#card-form").reset();
   $("#card-form [name=id]").value = "";
@@ -1283,16 +1401,24 @@ onSubmit("#expense-form", async event => {
   const form = new FormData(formElement);
   const id = form.get("id");
   const splitAmongCardMembers = form.get("user") === "__split__";
+  const splitSelected = form.get("user") === "__split_selected__";
+  const splitUserIds = splitSelected ? selectedSplitUserIds() : null;
+  if (splitSelected && splitUserIds.length < 2) {
+    alert("Escolha pelo menos duas pessoas para dividir a compra.");
+    updateExpenseSplitPanel();
+    return;
+  }
   const expenseData = {
     description: form.get("description"),
     amount: Number(form.get("amount")),
     date: form.get("date"),
-    userId: splitAmongCardMembers ? null : form.get("user"),
+    userId: splitAmongCardMembers || splitSelected ? null : form.get("user"),
     cardId: form.get("card"),
     categoryId: form.get("category") || null,
     status: form.get("status"),
     installments: Number(form.get("installments")),
-    splitAmongCardMembers
+    splitAmongCardMembers,
+    ...(splitSelected ? { splitUserIds } : {})
   };
   try {
     await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {
@@ -1302,10 +1428,13 @@ onSubmit("#expense-form", async event => {
     });
     if (!id) clearIdempotencyKey(formElement);
     formElement.reset();
+    renderSplitParticipants(activeUser ? [activeUser.id] : []);
     $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
     $("#expense-modal").close();
     await refreshSession();
-    showToast(id ? "Compra salva." : "Compra lançada.");
+    showToast(splitSelected
+      ? "Compra dividida entre os participantes escolhidos."
+      : id ? "Compra salva." : "Compra lançada.");
   } catch (error) { alert(error.message); }
 });
 

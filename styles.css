@@ -13,3 +13,12 @@
 .how-to-content { padding: 22px; }
 .how-to-steps { margin: 14px 0; padding-left: 22px; display: grid; gap: 12px; font-size: 14.5px; line-height: 1.5; color: #3d3b47; }
 .how-to-note { background: #f1effa; color: #51449a; border-radius: 10px; padding: 12px 14px; font-size: 13.5px; line-height: 1.5; margin: 0 0 6px; }
+
+/* "Dividido por": escolha de participantes no formulário de compra */
+.split-panel { border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 14px 0; }
+.split-panel legend { font-size: 12px; font-weight: 750; padding: 0 6px; }
+.split-participants { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.split-participant { display: flex !important; align-items: center; gap: 10px; margin: 0 !important; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; min-height: 44px; }
+.split-participant:has(input:checked) { background: #f1effa; border-color: #c9bff2; }
+.split-participant input[type="checkbox"] { width: 20px; height: 20px; flex: none; accent-color: var(--purple); margin: 0; }
+.split-panel .field-hint { margin: 0; }
