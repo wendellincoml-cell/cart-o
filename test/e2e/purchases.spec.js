@@ -51,6 +51,33 @@ test("user and card charts navigate to filtered purchases and report exports to 
   expect(csv).toContain('"Cartão";"Nubank"');
 });
 
+test("purchase selection filters by member and by unassigned owner", async ({ page }) => {
+  await loginAsAdmin(page);
+  const assignedDescription = `Com responsável ${Date.now()}`;
+  const unassignedDescription = `Sem responsável ${Date.now()}`;
+
+  await createExpense(page, assignedDescription, "user-ana");
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+  await createExpense(page, unassignedDescription, "");
+  await page.locator("#expense-submit").click();
+  await expect(page.locator("#expense-modal")).not.toBeVisible();
+
+  await page.locator('[data-page="expenses"]').click();
+  const ownerFilter = page.locator("#expense-filter-owner");
+  await ownerFilter.selectOption("user-ana");
+  await expect(page.locator("#all-expenses")).toContainText(assignedDescription);
+  await expect(page.locator("#all-expenses")).not.toContainText(unassignedDescription);
+
+  await ownerFilter.selectOption({ label: "Sem responsável" });
+  await expect(page.locator("#all-expenses")).toContainText(unassignedDescription);
+  await expect(page.locator("#all-expenses")).not.toContainText(assignedDescription);
+
+  await ownerFilter.selectOption("__all__");
+  await expect(page.locator("#all-expenses")).toContainText(assignedDescription);
+  await expect(page.locator("#all-expenses")).toContainText(unassignedDescription);
+});
+
 test("repeated form submission sends only one create request", async ({ page }) => {
   await loginAsAdmin(page);
   await createExpense(page, `Envio repetido ${Date.now()}`);

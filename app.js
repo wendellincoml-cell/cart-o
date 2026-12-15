@@ -232,6 +232,10 @@ function renderOptions() {
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
   ).join("");
   $("#dashboard-card").value = cards.some(card => card.id === dashboardCardId) ? dashboardCardId : "all";
+  $("#expense-filter-owner").innerHTML =
+    '<option value="__all__">Todos os responsáveis</option><option value="">Sem responsável</option>' +
+    users.map(user => `<option value="${escapeHTML(user.id)}">${escapeHTML(user.name)}</option>`).join("");
+  $("#expense-owner-filter-control").hidden = activeUser?.role !== "admin";
   $("#budget-category").innerHTML = `<option value="">Todas</option>` + categories.map(category =>
     `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
   ).join("");
@@ -499,6 +503,7 @@ function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) 
 function renderDashboard() {
   const monthRows = getMonthExpenseRows(expenses, billMonth);
   const rows = getDashboardRows(expenses, billMonth, dashboardCardId);
+  $("#expense-filter-owner").value = expenseOwnerFilterId ?? "__all__";
   const filters = {
     name: $("#expense-filter-name").value,
     minimumAmount: $("#expense-filter-minimum").value,
@@ -511,9 +516,11 @@ function renderDashboard() {
     : rows.filter(row => row.expense.userId === null && !row.expense.shares?.length);
   const ownerFilteredRows = expenseOwnerFilterId === null
     ? selectionRows
-    : selectionRows.filter(row => row.expense.shares?.length
-      ? row.expense.shares.some(share => share.userId === expenseOwnerFilterId)
-      : row.expense.userId === expenseOwnerFilterId);
+    : expenseOwnerFilterId === ""
+      ? selectionRows.filter(row => row.expense.userId === null && !row.expense.shares?.length)
+      : selectionRows.filter(row => row.expense.shares?.length
+        ? row.expense.shares.some(share => share.userId === expenseOwnerFilterId)
+        : row.expense.userId === expenseOwnerFilterId);
   const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
   const myExpenseRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
   renderExpenseContext(filters);
@@ -607,6 +614,10 @@ function renderDashboard() {
 document.querySelectorAll(".expense-filter").forEach(input =>
   input.addEventListener("input", renderDashboard)
 );
+$("#expense-filter-owner").addEventListener("change", event => {
+  expenseOwnerFilterId = event.currentTarget.value === "__all__" ? null : event.currentTarget.value;
+  renderDashboard();
+});
 $("#clear-all-expense-context").addEventListener("click", () => {
   billMonth = new Date().toISOString().slice(0, 7);
   dashboardCardId = "all";
@@ -619,6 +630,7 @@ $("#clear-all-expense-context").addEventListener("click", () => {
 });
 $("#clear-expense-filters").addEventListener("click", () => {
   document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
+  expenseOwnerFilterId = null;
   renderDashboard();
 });
 $("#clear-expense-owner-filter").addEventListener("click", () => {

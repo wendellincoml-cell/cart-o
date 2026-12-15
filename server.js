@@ -785,13 +785,17 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   const userId = splitAmongCardMembers
     ? null
     : req.user.role === "admin"
-      ? String(req.body.userId || req.user.id)
+      ? req.body.userId === undefined
+        ? req.user.id
+        : req.body.userId
+          ? String(req.body.userId)
+          : null
       : req.user.id;
   const cardId = String(req.body.cardId || "");
   if (!description || !Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: "Descrição, valor e data são obrigatórios." });
   }
-  if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
+  if (userId && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
   if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
   const expenseData = {
