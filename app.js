@@ -253,7 +253,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
   if (!rows.length) {
     element.innerHTML = `<div class="empty">${hasActiveFilters ? "Nenhuma compra corresponde aos filtros." : emptyMessage}</div>`;
     if (elementId === "all-expenses") updateBulkDeleteControls();
-    if (elementId === "my-expenses-list") updateMyExpenseImageControls();
+    if (elementId === "my-expenses-list") updateMyExpenseImageControls(0);
     return;
   }
   element.innerHTML = rows.map(({ expense, installment }) => {
@@ -273,9 +273,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       ? isAdmin || isUnassigned
         ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)}" />`
         : '<span class="expense-select-spacer"></span>'
-      : elementId === "my-expenses-list"
-        ? `<input type="checkbox" class="expense-select" data-my-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)} para gerar JPEG" />`
-        : "";
+      : "";
     const ownerSelect = isAdmin
       ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
           <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
@@ -320,10 +318,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     );
     updateBulkDeleteControls();
   } else if (elementId === "my-expenses-list") {
-    element.querySelectorAll("[data-my-expense-select]").forEach(checkbox =>
-      checkbox.addEventListener("change", updateMyExpenseImageControls)
-    );
-    updateMyExpenseImageControls();
+    updateMyExpenseImageControls(rows.length);
   }
 }
 
@@ -383,16 +378,9 @@ function updateBulkDeleteControls() {
     : "Selecionar para mim";
 }
 
-function updateMyExpenseImageControls() {
-  const checkboxes = [...$("#my-expenses-list").querySelectorAll("[data-my-expense-select]")];
-  const selectedCount = checkboxes.filter(checkbox => checkbox.checked).length;
-  const selectAll = $("#select-all-my-expenses");
-  selectAll.disabled = checkboxes.length === 0;
-  selectAll.checked = checkboxes.length > 0 && selectedCount === checkboxes.length;
-  selectAll.indeterminate = selectedCount > 0 && selectedCount < checkboxes.length;
+function updateMyExpenseImageControls(rowCount) {
   const downloadButton = $("#download-my-expenses-jpeg");
-  downloadButton.disabled = selectedCount === 0;
-  downloadButton.textContent = selectedCount ? `Gerar JPEG (${selectedCount})` : "Gerar JPEG";
+  downloadButton.disabled = rowCount === 0;
 }
 
 function fitCanvasText(context, value, maxWidth) {
@@ -429,7 +417,7 @@ async function buildMyExpensesJpeg(rows) {
   context.fillRect(padding, 150, width - padding * 2, 78);
   context.fillStyle = "#686575";
   context.font = "20px Arial, sans-serif";
-  context.fillText(`${rows.length} ${rows.length === 1 ? "compra selecionada" : "compras selecionadas"}`, padding + 24, 182);
+  context.fillText(`${rows.length} ${rows.length === 1 ? "compra incluída" : "compras incluídas"}`, padding + 24, 182);
   context.fillStyle = "#5d49bd";
   context.font = "700 28px Arial, sans-serif";
   context.textAlign = "right";
@@ -598,12 +586,6 @@ $("#select-all-expenses").addEventListener("change", event => {
     checkbox.checked = event.currentTarget.checked;
   });
   updateBulkDeleteControls();
-});
-$("#select-all-my-expenses").addEventListener("change", event => {
-  $("#my-expenses-list").querySelectorAll("[data-my-expense-select]").forEach(checkbox => {
-    checkbox.checked = event.currentTarget.checked;
-  });
-  updateMyExpenseImageControls();
 });
 $("#claim-selected-expenses").addEventListener("click", async () => {
   const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
@@ -857,12 +839,8 @@ $("#download-monthly-report").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 });
 $("#download-my-expenses-jpeg").addEventListener("click", async () => {
-  const selectedIds = new Set(
-    [...$("#my-expenses-list").querySelectorAll("[data-my-expense-select]:checked")]
-      .map(checkbox => checkbox.dataset.myExpenseSelect)
-  );
   const rows = getDashboardRows(expenses, billMonth, dashboardCardId)
-    .filter(row => selectedIds.has(row.expense.id) && getUserExpenseAmount(row, activeUser?.id) > 0);
+    .filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
   if (!rows.length) return;
 
   try {

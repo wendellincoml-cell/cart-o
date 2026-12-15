@@ -80,7 +80,7 @@ test("my purchases shows the total assigned to the signed-in user", async ({ pag
   await expect(page.locator("#my-expenses-total")).toHaveText("R$ 137,25");
 });
 
-test("my purchases exports only selected items as a JPEG", async ({ page }) => {
+test("my purchases exports assigned items as a JPEG without manual selection", async ({ page }) => {
   await loginAsAdmin(page);
   const description = `Imagem compra ${Date.now()}`;
   await createExpense(page, description, "user-voce");
@@ -90,9 +90,9 @@ test("my purchases exports only selected items as a JPEG", async ({ page }) => {
   await page.locator('[data-expense-subpage="mine"]').click();
 
   const exportButton = page.locator("#download-my-expenses-jpeg");
-  await expect(exportButton).toBeDisabled();
-  await page.locator(`[data-my-expense-select][aria-label="Selecionar ${description} para gerar JPEG"]`).check();
   await expect(exportButton).toBeEnabled();
+  await expect(page.locator("#select-all-my-expenses")).toHaveCount(0);
+  await expect(page.locator("[data-my-expense-select]")).toHaveCount(0);
   const downloadPromise = page.waitForEvent("download");
   await exportButton.click();
   const download = await downloadPromise;
