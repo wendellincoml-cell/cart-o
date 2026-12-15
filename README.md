@@ -9,6 +9,7 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - Usuários, cartões, categorias, compras e orçamentos persistidos em SQLite
 - Parcelamento mensal
 - Total previsto por todos os cartões ou por cartão individual no painel de visão geral
+- Os gráficos de pessoa e cartão abrem as compras correspondentes; o relatório mensal pode ser baixado em CSV
 - Administração de membros
 - CRUD de compras, cartões, usuários, categorias e orçamentos
 - Cadastro público de novas famílias e criação de conta pelo login
@@ -20,6 +21,8 @@ Aplicação web para controle compartilhado de cartões de crédito e compras fa
 - PDFs/CSVs são lidos no navegador: o arquivo e o texto bruto extraído não são enviados nem salvos; somente os lançamentos confirmados são persistidos
 - Valores negativos não são importados como compras
 - Compras importadas ficam sem responsável até que os membros as selecionem; a importação permite escolher o cartão da fatura
+- Compras podem ser divididas igualmente entre os usuários autorizados no cartão; o lançamento permanece único e centavos restantes são distribuídos de forma determinística
+- Criações e importações usam chaves de idempotência para que reenvios da mesma operação não dupliquem registros
 - Responsividade para celular e desktop
 - Instalação como PWA em dispositivos compatíveis
 

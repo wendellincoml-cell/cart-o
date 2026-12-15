@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { db, databaseType } from "./db.js";
+import { splitAmountEqually } from "./expense-shares.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -151,6 +152,33 @@ const familyStatement = async (familyId, requester) => {
         WHERE expenses.family_id = ?
           AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
       `, [familyId, requester.id]);
+  const shareRows = requester.role === "admin"
+    ? await db.all(`
+        SELECT shares.expense_id AS "expenseId", shares.user_id AS "userId",
+               users.name AS "userName", shares.amount
+        FROM expense_shares shares
+        JOIN users ON users.id = shares.user_id
+        JOIN expenses ON expenses.id = shares.expense_id
+        WHERE expenses.family_id = ?
+        ORDER BY shares.expense_id, shares.user_id
+      `, [familyId])
+    : await db.all(`
+        SELECT shares.expense_id AS "expenseId", shares.user_id AS "userId",
+               users.name AS "userName", shares.amount
+        FROM expense_shares shares
+        JOIN users ON users.id = shares.user_id
+        JOIN expenses ON expenses.id = shares.expense_id
+        WHERE expenses.family_id = ?
+          AND expenses.card_id IN (SELECT card_id FROM user_card_access WHERE user_id = ?)
+        ORDER BY shares.expense_id, shares.user_id
+      `, [familyId, requester.id]);
+  const sharesByExpense = new Map();
+  for (const share of shareRows) {
+    const shares = sharesByExpense.get(share.expenseId) || [];
+    shares.push({ userId: share.userId, userName: share.userName, amount: share.amount });
+    sharesByExpense.set(share.expenseId, shares);
+  }
+  for (const expense of expenseRows) expense.shares = sharesByExpense.get(expense.id) || [];
   const budgets = requester.role === "admin"
     ? await db.all(`
         SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount
@@ -162,6 +190,52 @@ const familyStatement = async (familyId, requester) => {
 
 const hasCardAccess = async (user, cardId) => user.role === "admin" ||
   Boolean(await db.get("SELECT card_id FROM user_card_access WHERE user_id = ? AND card_id = ?", [user.id, cardId]));
+
+const getAuthorizedCardUserIds = async (tx, familyId, cardId) => (await tx.all(`
+  SELECT users.id
+  FROM users
+  WHERE users.family_id = ?
+    AND (
+      users.role = 'admin'
+      OR EXISTS (
+        SELECT 1 FROM user_card_access access
+        WHERE access.user_id = users.id AND access.card_id = ?
+      )
+    )
+  ORDER BY users.id
+`, [familyId, cardId])).map(user => user.id);
+
+const saveExpenseShares = async (tx, expenseId, amount, userIds) => {
+  const shares = splitAmountEqually(amount, userIds);
+  await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expenseId]);
+  for (const share of shares) {
+    await tx.run(
+      "INSERT INTO expense_shares (expense_id, user_id, amount) VALUES (?, ?, ?)",
+      [expenseId, share.userId, share.amount]
+    );
+  }
+  return shares;
+};
+
+const getExpenseWithShares = async (tx, expenseId) => {
+  const expense = await tx.get(`
+    SELECT expenses.id, expenses.description, expenses.amount,
+           expenses.purchase_date AS date, expenses.user_id AS "userId",
+           expenses.card_id AS "cardId", expenses.category_id AS "categoryId",
+           expenses.installments, expenses.status
+    FROM expenses
+    WHERE expenses.id = ?
+  `, [expenseId]);
+  if (!expense) return undefined;
+  expense.shares = await tx.all(`
+    SELECT shares.user_id AS "userId", users.name AS "userName", shares.amount
+    FROM expense_shares shares
+    JOIN users ON users.id = shares.user_id
+    WHERE shares.expense_id = ?
+    ORDER BY shares.user_id
+  `, [expenseId]);
+  return expense;
+};
 
 const validateCardIds = async (familyId, cardIds) => {
   if (!Array.isArray(cardIds)) return null;
@@ -569,13 +643,69 @@ app.delete("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
   res.json({ ok: true });
 });
 
+const runIdempotentRequest = async (req, operation, payload, action) => {
+  const key = req.get("Idempotency-Key") || "";
+  if (!/^[\w-]{16,128}$/.test(key)) {
+    return {
+      status: 400,
+      body: { error: "Envie uma chave Idempotency-Key válida para esta operação." },
+      replayed: false
+    };
+  }
+  const requestHash = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return db.transaction(async tx => {
+    await tx.run(`
+      INSERT INTO idempotency_keys (
+        user_id, idempotency_key, operation, request_hash, response_status, response_body, created_at
+      )
+      VALUES (?, ?, ?, ?, NULL, NULL, ?)
+      ON CONFLICT (user_id, idempotency_key, operation) DO NOTHING
+    `, [req.user.id, key, operation, requestHash, new Date().toISOString()]);
+    const stored = await tx.get(`
+      SELECT request_hash AS "requestHash", response_status AS "responseStatus", response_body AS "responseBody"
+      FROM idempotency_keys
+      WHERE user_id = ? AND idempotency_key = ? AND operation = ?
+    `, [req.user.id, key, operation]);
+    if (stored.requestHash !== requestHash) {
+      return {
+        status: 409,
+        body: { error: "Esta chave de operação já foi usada com outros dados." },
+        replayed: false
+      };
+    }
+    if (stored.responseBody !== null) {
+      return {
+        status: Number(stored.responseStatus),
+        body: JSON.parse(stored.responseBody),
+        replayed: true
+      };
+    }
+    const response = await action(tx);
+    await tx.run(`
+      UPDATE idempotency_keys
+      SET response_status = ?, response_body = ?
+      WHERE user_id = ? AND idempotency_key = ? AND operation = ?
+    `, [
+      response.status,
+      JSON.stringify(response.body),
+      req.user.id,
+      key,
+      operation
+    ]);
+    return { ...response, replayed: false };
+  });
+};
+
 app.post("/api/expenses", requireAuth, async (req, res) => {
   const description = String(req.body.description || "").trim();
   const amount = Number(req.body.amount);
   const date = String(req.body.date || "");
-  const userId = req.user.role === "admin"
-    ? String(req.body.userId || req.user.id)
-    : req.user.id;
+  const splitAmongCardMembers = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
+  const userId = splitAmongCardMembers
+    ? null
+    : req.user.role === "admin"
+      ? String(req.body.userId || req.user.id)
+      : req.user.id;
   const cardId = String(req.body.cardId || "");
   if (!description || !Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: "Descrição, valor e data são obrigatórios." });
@@ -583,12 +713,38 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
   if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
-  const id = crypto.randomUUID();
-  await db.run(`
-    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [id, req.user.family_id, description, amount, date, userId, cardId, req.body.categoryId || null, Number(req.body.installments) || 1, req.body.status || "planned", new Date().toISOString()]);
-  res.status(201).json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [id]));
+  const expenseData = {
+    description,
+    amount,
+    date,
+    userId,
+    cardId,
+    categoryId: req.body.categoryId || null,
+    installments: Number(req.body.installments) || 1,
+    status: req.body.status || "planned",
+    splitAmongCardMembers
+  };
+  const response = await runIdempotentRequest(req, "expense.create", expenseData, async tx => {
+    const id = crypto.randomUUID();
+    await tx.run(`
+      INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      id, req.user.family_id, expenseData.description, expenseData.amount, expenseData.date,
+      expenseData.userId, expenseData.cardId, expenseData.categoryId, expenseData.installments,
+      expenseData.status, new Date().toISOString()
+    ]);
+    if (expenseData.splitAmongCardMembers) {
+      const authorizedUserIds = await getAuthorizedCardUserIds(tx, req.user.family_id, expenseData.cardId);
+      await saveExpenseShares(tx, id, expenseData.amount, authorizedUserIds);
+    }
+    return {
+      status: 201,
+      body: await getExpenseWithShares(tx, id)
+    };
+  });
+  res.set("Idempotency-Replayed", String(response.replayed));
+  res.status(response.status).json(response.body);
 });
 
 app.post("/api/expenses/import", requireAuth, async (req, res) => {
@@ -631,15 +787,11 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "Uma ou mais compras importadas são inválidas." });
   }
 
-  const imported = purchases.map(purchase => ({
-    id: crypto.randomUUID(),
-    ...purchase
-  }));
-  const createdAt = new Date().toISOString();
-  const result = await db.transaction(async tx => {
+  const response = await runIdempotentRequest(req, "expense.import", { cardId, purchases }, async tx => {
     let importedCount = 0;
     let alreadyTrackedCount = 0;
-    for (const purchase of imported) {
+    const createdAt = new Date().toISOString();
+    for (const purchase of purchases) {
       if (purchase.amountIsInstallment) {
         const existingRows = await tx.all(`
           SELECT description, amount, purchase_date, installments,
@@ -669,6 +821,7 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
         }
       }
 
+      const id = crypto.randomUUID();
       await tx.run(`
         INSERT INTO expenses (
           id, family_id, description, amount, purchase_date, user_id, card_id, category_id,
@@ -677,29 +830,50 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
         )
         VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, 'planned', ?)
       `, [
-        purchase.id, req.user.family_id, purchase.description, purchase.amount, purchase.date, cardId,
+        id, req.user.family_id, purchase.description, purchase.amount, purchase.date, cardId,
         purchase.installments, purchase.amountIsInstallment, purchase.installmentStartMonth,
         purchase.installmentNumber, createdAt
       ]);
       importedCount++;
     }
-    return { imported: importedCount, alreadyTracked: alreadyTrackedCount };
+    return {
+      status: 201,
+      body: { imported: importedCount, alreadyTracked: alreadyTrackedCount }
+    };
   });
-  res.status(201).json(result);
+  res.set("Idempotency-Replayed", String(response.replayed));
+  res.status(response.status).json(response.body);
 });
 
 app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
   if (!await hasCardAccess(req.user, expense.card_id)) return res.status(404).json({ error: "Compra não encontrada." });
-  if (req.user.role !== "admin" && expense.user_id !== null && expense.user_id !== req.user.id) {
-    return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
+  const currentShares = await db.all(
+    "SELECT user_id AS \"userId\" FROM expense_shares WHERE expense_id = ? ORDER BY user_id",
+    [expense.id]
+  );
+  const currentlyShared = currentShares.length > 0;
+  if (req.user.role !== "admin") {
+    const canEdit = currentlyShared
+      ? currentShares.some(share => share.userId === req.user.id)
+      : expense.user_id === null || expense.user_id === req.user.id;
+    if (!canEdit) return res.status(403).json({ error: "Você só pode alterar suas próprias compras." });
   }
   const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
-  const userId = req.user.role === "admin"
-    ? req.body.userId === undefined ? expense.user_id : req.body.userId ? String(req.body.userId) : null
-    : expense.user_id || req.user.id;
+  const requestedSplit = req.body.splitAmongCardMembers === true || req.body.userId === "__split__";
+  const shouldBeShared = requestedSplit || (currentlyShared && req.body.userId === undefined);
+  const userId = shouldBeShared
+    ? null
+    : req.user.role === "admin"
+      ? req.body.userId === undefined ? expense.user_id : req.body.userId ? String(req.body.userId) : null
+      : expense.user_id || req.user.id;
   const cardId = req.body.cardId ? String(req.body.cardId) : expense.card_id;
+  const amount = req.body.amount === undefined ? expense.amount : Number(req.body.amount);
+  const description = req.body.description?.trim() || expense.description;
+  const purchaseDate = req.body.date || expense.purchase_date;
+  const categoryId = req.body.categoryId === undefined ? expense.category_id : req.body.categoryId || null;
+  const installments = req.body.installments === undefined ? expense.installments : Number(req.body.installments) || 1;
   if (userId !== null && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
     return res.status(400).json({ error: "Responsável inválido." });
   }
@@ -707,23 +881,23 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
     return res.status(400).json({ error: "Cartão inválido." });
   }
   if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
-  await db.run(`
-    UPDATE expenses
-    SET description = ?, amount = ?, purchase_date = ?, user_id = ?, card_id = ?,
-        category_id = ?, installments = ?, status = ?
-    WHERE id = ?
-  `, [
-    req.body.description?.trim() || expense.description,
-    req.body.amount === undefined ? expense.amount : Number(req.body.amount),
-    req.body.date || expense.purchase_date,
-    userId,
-    cardId,
-    req.body.categoryId === undefined ? expense.category_id : req.body.categoryId || null,
-    req.body.installments === undefined ? expense.installments : Number(req.body.installments) || 1,
-    status,
-    expense.id
-  ]);
-  res.json(await db.get('SELECT id, description, amount, purchase_date AS date, user_id AS "userId", card_id AS "cardId", category_id AS "categoryId", installments, status FROM expenses WHERE id = ?', [expense.id]));
+  await db.transaction(async tx => {
+    await tx.run(`
+      UPDATE expenses
+      SET description = ?, amount = ?, purchase_date = ?, user_id = ?, card_id = ?,
+          category_id = ?, installments = ?, status = ?
+      WHERE id = ?
+    `, [description, amount, purchaseDate, userId, cardId, categoryId, installments, status, expense.id]);
+    if (shouldBeShared) {
+      const shareUserIds = requestedSplit || cardId !== expense.card_id
+        ? await getAuthorizedCardUserIds(tx, req.user.family_id, cardId)
+        : currentShares.map(share => share.userId);
+      await saveExpenseShares(tx, expense.id, amount, shareUserIds);
+    } else if (currentlyShared) {
+      await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expense.id]);
+    }
+  });
+  res.json(await getExpenseWithShares(db, expense.id));
 });
 
 app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
@@ -746,6 +920,7 @@ app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
     }
     for (const id of ids) {
       await tx.run("UPDATE expenses SET user_id = ? WHERE id = ? AND family_id = ?", [req.user.id, id, req.user.family_id]);
+      await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [id]);
     }
     return { assigned: ids.length };
   });

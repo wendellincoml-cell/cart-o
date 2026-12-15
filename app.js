@@ -1,6 +1,14 @@
 import { parseCSV, parsePdfLines } from "./invoice-import.js";
-import { installmentForMonth } from "./expense-installments.js";
 import { filterExpenseRows } from "./expense-filters.js";
+import {
+  buildMonthlyReport,
+  getDashboardRows,
+  getMonthExpenseRows,
+  summarizeCards,
+  summarizeOwners
+} from "./expense-dashboard.js";
+import { buildMonthlyReportCsv } from "./expense-report.js";
+import { getInstallmentShares, getUserExpenseAmount } from "./expense-shares.js";
 
 let users = [];
 let cards = [];
@@ -172,9 +180,19 @@ function onSubmit(formSelector, handler) {
   });
 }
 
-const getMonthExpenses = month => expenses
-  .map(expense => ({ expense, installment: installmentForMonth(expense, month) }))
-  .filter(row => row.installment);
+function getIdempotencyHeaders(element, payload) {
+  const fingerprint = JSON.stringify(payload);
+  if (element.dataset.idempotencyFingerprint !== fingerprint || !element.dataset.idempotencyKey) {
+    element.dataset.idempotencyFingerprint = fingerprint;
+    element.dataset.idempotencyKey = crypto.randomUUID();
+  }
+  return { "Idempotency-Key": element.dataset.idempotencyKey };
+}
+
+function clearIdempotencyKey(element) {
+  delete element.dataset.idempotencyFingerprint;
+  delete element.dataset.idempotencyKey;
+}
 
 function applySession(data) {
   activeUser = data.user;
@@ -196,7 +214,7 @@ function applySession(data) {
 function renderOptions() {
   $("#expense-user").innerHTML = `${activeUser?.role === "admin" ? '<option value="">Sem responsável</option>' : ""}` + users.map(user =>
     `<option value="${escapeHTML(user.id)}" ${user.id === activeUser?.id ? "selected" : ""}>${escapeHTML(user.name)}</option>`
-  ).join("");
+  ).join("") + '<option value="__split__">Dividir para todos</option>';
   $("#expense-card").innerHTML = cards.map(card =>
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
   ).join("");
@@ -238,8 +256,11 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       ? `${installment.number}/${installment.count} · ${money(installment.amount)} da parcela`
       : `${status} · À vista`;
     const isAdmin = activeUser?.role === "admin";
-    const isUnassigned = expense.userId === null;
-    const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id;
+    const shares = expense.shares || [];
+    const isShared = shares.length > 0;
+    const isSharedOwner = shares.some(share => share.userId === activeUser?.id);
+    const isUnassigned = expense.userId === null && !isShared;
+    const canEdit = isAdmin || isUnassigned || expense.userId === activeUser?.id || isSharedOwner;
     const selectionControl = elementId === "all-expenses"
       ? isAdmin || isUnassigned
         ? `<input type="checkbox" class="expense-select" data-expense-select="${escapeHTML(expense.id)}" aria-label="Selecionar ${escapeHTML(expense.description)}" />`
@@ -249,18 +270,29 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
       ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Responsável por ${escapeHTML(expense.description)}">
           <option value="" ${isUnassigned ? "selected" : ""}>Sem responsável</option>
           ${users.map(member => `<option value="${escapeHTML(member.id)}" ${member.id === expense.userId ? "selected" : ""}>${escapeHTML(member.name)}</option>`).join("")}
+          <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? `Dividido para todos (${shares.length})` : "Dividir para todos"}</option>
         </select>`
-      : isUnassigned
+      : isUnassigned || isSharedOwner
         ? `<select class="expense-owner-select" data-expense-owner="${escapeHTML(expense.id)}" aria-label="Selecionar responsável por ${escapeHTML(expense.description)}">
-            <option value="" selected>Sem responsável</option>
-            <option value="${escapeHTML(activeUser.id)}">Selecionar para mim</option>
+            ${isUnassigned ? '<option value="" selected>Sem responsável</option>' : ""}
+            <option value="${escapeHTML(activeUser.id)}">${isShared ? "Selecionar só para mim" : "Selecionar para mim"}</option>
+            <option value="__split__" ${isShared ? "selected" : ""}>${isShared ? `Dividido para todos (${shares.length})` : "Dividir para todos"}</option>
           </select>`
         : "";
+    const ownerLabel = isShared
+      ? `Dividida entre ${shares.length} usuários`
+      : user?.name || expense.userName || "Sem responsável";
+    const shareDetails = isShared
+      ? getInstallmentShares(expense, installment).map(share =>
+        `${escapeHTML(share.userName || getUser(share.userId)?.name || "Membro")}: ${money(share.amount)}`
+      ).join(" · ")
+      : "";
     return `<div class="expense-item">
       ${selectionControl}
       <div class="expense-icon">${installment.count > 1 ? "◫" : "⌑"}</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
-        <small>${escapeHTML(user?.name || expense.userName || "Sem responsável")} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
+        <small>${escapeHTML(ownerLabel)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}</small>
+        ${shareDetails ? `<small>Divisão desta parcela: ${shareDetails}</small>` : ""}
         ${ownerSelect}</div>
       <div class="expense-amount"><strong>${money(installment.amount)}</strong><small>${installmentText}</small>
         ${canEdit ? `<div class="record-actions"><button type="button" class="text-action" data-expense-edit="${escapeHTML(expense.id)}">${isUnassigned && !isAdmin ? "Selecionar compra" : "Editar"}</button>${isAdmin || expense.userId === activeUser?.id ? `<button type="button" class="text-action danger" data-expense-delete="${escapeHTML(expense.id)}">Excluir</button>` : ""}</div>` : ""}
@@ -278,6 +310,41 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     );
     updateBulkDeleteControls();
   }
+}
+
+function renderExpenseContext(filters) {
+  const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
+  const selectedOwner = expenseOwnerFilterId === null
+    ? null
+    : expenseOwnerFilterId === ""
+      ? "Sem responsável"
+      : getUser(expenseOwnerFilterId)?.name || "Membro";
+  const period = new Date(`${billMonth}-01T12:00:00`).toLocaleDateString("pt-BR", {
+    month: "long",
+    year: "numeric"
+  });
+  const details = [
+    `Fatura: ${period}`,
+    `Cartão: ${selectedCard?.name || "Todos"}`,
+    `Responsável: ${selectedOwner || "Todos"}`
+  ];
+  if (expenseRecordsMode) details.push("Visão: todos os registros");
+  const activeFilters = [];
+  if (filters.name) activeFilters.push(`Nome: ${filters.name}`);
+  if (filters.minimumAmount) activeFilters.push(`Mínimo: ${money(filters.minimumAmount)}`);
+  if (filters.maximumAmount) activeFilters.push(`Máximo: ${money(filters.maximumAmount)}`);
+  if (filters.fromDate) activeFilters.push(`A partir de ${filters.fromDate}`);
+  if (filters.toDate) activeFilters.push(`Até ${filters.toDate}`);
+  if (activeFilters.length) details.push(`Filtros da seleção: ${activeFilters.join(", ")}`);
+  $("#expense-context-label").textContent = details.join(" · ");
+
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const hasActiveFilters = billMonth !== currentMonth ||
+    dashboardCardId !== "all" ||
+    expenseOwnerFilterId !== null ||
+    expenseRecordsMode ||
+    activeFilters.length > 0;
+  $("#clear-all-expense-context").hidden = !hasActiveFilters;
 }
 
 function updateBulkDeleteControls() {
@@ -316,10 +383,8 @@ function openExpenseResults({ ownerId = null, cardId, showAllRecords = false }) 
 }
 
 function renderDashboard() {
-  const monthRows = getMonthExpenses(billMonth);
-  const rows = dashboardCardId === "all"
-    ? monthRows
-    : monthRows.filter(row => row.expense.cardId === dashboardCardId);
+  const monthRows = getMonthExpenseRows(expenses, billMonth);
+  const rows = getDashboardRows(expenses, billMonth, dashboardCardId);
   const filters = {
     name: $("#expense-filter-name").value,
     minimumAmount: $("#expense-filter-minimum").value,
@@ -329,12 +394,15 @@ function renderDashboard() {
   };
   const selectionRows = activeUser?.role === "admin" || expenseRecordsMode
     ? rows
-    : rows.filter(row => row.expense.userId === null);
+    : rows.filter(row => row.expense.userId === null && !row.expense.shares?.length);
   const ownerFilteredRows = expenseOwnerFilterId === null
     ? selectionRows
-    : selectionRows.filter(row => row.expense.userId === expenseOwnerFilterId);
+    : selectionRows.filter(row => row.expense.shares?.length
+      ? row.expense.shares.some(share => share.userId === expenseOwnerFilterId)
+      : row.expense.userId === expenseOwnerFilterId);
   const visibleExpenseRows = filterExpenseRows(ownerFilteredRows, filters);
-  const myExpenseRows = rows.filter(row => row.expense.userId === activeUser?.id);
+  const myExpenseRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+  renderExpenseContext(filters);
   const total = rows.reduce((sum, row) => sum + row.installment.amount, 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
   $("#total-spend").previousElementSibling.textContent = selectedCard
@@ -344,20 +412,7 @@ function renderDashboard() {
   $("#purchase-count").textContent = rows.length;
   $("#installment-count").textContent = `${rows.filter(row => row.installment.count > 1).length} compras parceladas`;
   $("#card-count").textContent = cards.length;
-  const totalsByOwner = new Map(users.map(user => [user.id, { user, total: 0 }]));
-  for (const row of rows) {
-    const ownerId = row.expense.userId || "";
-    if (!totalsByOwner.has(ownerId)) {
-      totalsByOwner.set(ownerId, {
-        user: ownerId
-          ? { id: ownerId, name: row.expense.userName || "Membro", color: "#7059d8" }
-          : { id: "", name: "Sem responsável", color: "#a8a6a0" },
-        total: 0
-      });
-    }
-    totalsByOwner.get(ownerId).total += row.installment.amount;
-  }
-  const chartTotals = [...totalsByOwner.values()];
+  const chartTotals = summarizeOwners(rows, users);
   const max = Math.max(...chartTotals.map(row => row.total), 1);
   $("#user-chart").innerHTML = chartTotals.length ? chartTotals.map(row => `
     <button type="button" class="bar-row chart-link" data-expense-user="${escapeHTML(row.user.id)}" aria-label="Ver compras de ${escapeHTML(row.user.name)}">
@@ -371,12 +426,7 @@ function renderDashboard() {
       showAllRecords: button.dataset.expenseUser !== ""
     });
   }));
-  const cardTotals = cards.map(card => ({
-    card,
-    total: monthRows
-      .filter(row => row.expense.cardId === card.id)
-      .reduce((sum, row) => sum + row.installment.amount, 0)
-  }));
+  const cardTotals = summarizeCards(monthRows, cards);
   const cardMax = Math.max(...cardTotals.map(row => row.total), 1);
   $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => `
     <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="Ver registros da fatura do cartão ${escapeHTML(row.card.name)}">
@@ -399,6 +449,14 @@ function renderDashboard() {
       : "Compras e parcelas";
   $("#clear-expense-owner-filter").hidden = !selectedOwner && !expenseRecordsMode;
   $("#clear-expense-owner-filter").textContent = selectedOwner ? "Limpar filtro" : "Voltar à seleção";
+  const monthlyReport = buildMonthlyReport(rows, users, cards);
+  $("#monthly-report-owners").innerHTML = monthlyReport.owners.length
+    ? monthlyReport.owners.map(row => `<tr><td>${escapeHTML(row.user.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
+    : '<tr><td colspan="3" class="empty">Nenhuma compra nesta fatura.</td></tr>';
+  $("#monthly-report-cards").innerHTML = monthlyReport.cards.length
+    ? monthlyReport.cards.map(row => `<tr><td>${escapeHTML(row.card.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
+    : '<tr><td colspan="3" class="empty">Nenhum cartão cadastrado.</td></tr>';
+  $("#download-monthly-report").disabled = rows.length === 0;
   renderExpenseList(
     "all-expenses",
     visibleExpenseRows.slice().reverse(),
@@ -416,6 +474,16 @@ function renderDashboard() {
 document.querySelectorAll(".expense-filter").forEach(input =>
   input.addEventListener("input", renderDashboard)
 );
+$("#clear-all-expense-context").addEventListener("click", () => {
+  billMonth = new Date().toISOString().slice(0, 7);
+  dashboardCardId = "all";
+  expenseOwnerFilterId = null;
+  expenseRecordsMode = false;
+  $("#bill-month").value = billMonth;
+  $("#dashboard-card").value = dashboardCardId;
+  document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
+  renderDashboard();
+});
 $("#clear-expense-filters").addEventListener("click", () => {
   document.querySelectorAll(".expense-filter").forEach(input => { input.value = ""; });
   renderDashboard();
@@ -505,7 +573,8 @@ function renderBudgets() {
 
 function renderUsers() {
   $("#user-grid").innerHTML = users.map(user => {
-    const total = getMonthExpenses(billMonth).filter(row => row.expense.userId === user.id).reduce((sum, row) => sum + row.installment.amount, 0);
+    const total = getMonthExpenseRows(expenses, billMonth)
+      .reduce((sum, row) => sum + getUserExpenseAmount(row, user.id), 0);
     const cardNames = (user.cardIds || []).map(id => cards.find(card => card.id === id)?.name).filter(Boolean);
     const cardAccess = user.role === "admin" ? "Todos os cartões" : cardNames.join(", ") || "Nenhum cartão autorizado";
     return `<article class="user-card"><div class="avatar" style="background:${escapeHTML(user.color)}">${escapeHTML(avatarGlyph(user.avatar))}</div>
@@ -669,6 +738,19 @@ $("#dashboard-card").addEventListener("change", event => {
   dashboardCardId = event.target.value;
   renderDashboard();
 });
+$("#download-monthly-report").addEventListener("click", () => {
+  const rows = getDashboardRows(expenses, billMonth, dashboardCardId);
+  const report = buildMonthlyReport(rows, users, cards);
+  const blob = new Blob([buildMonthlyReportCsv(report, billMonth)], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `relatorio-compras-${billMonth}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+});
 
 const open = selector => $(selector).showModal();
 $("#profile-avatar").innerHTML = avatarOptions.map(([value, label, glyph]) =>
@@ -749,7 +831,7 @@ function openExpenseEdit(id) {
   $("#expense-form [name=description]").value = expense.description;
   $("#expense-form [name=amount]").value = expense.amount;
   $("#expense-form [name=date]").value = expense.date;
-  $("#expense-form [name=user]").value = expense.userId;
+  $("#expense-form [name=user]").value = expense.shares?.length ? "__split__" : expense.userId || "";
   $("#expense-form [name=card]").value = expense.cardId;
   $("#expense-form [name=category]").value = expense.categoryId || "";
   $("#expense-form [name=status]").value = expense.status || "planned";
@@ -775,19 +857,21 @@ async function updateExpenseOwner(select) {
   const expense = expenses.find(item => item.id === select.dataset.expenseOwner);
   if (!expense) return;
   const previousUserId = expense.userId;
+  const isCurrentlyShared = Boolean(expense.shares?.length);
+  const splitAmongCardMembers = select.value === "__split__";
   const userId = select.value || null;
-  if (userId === previousUserId) return;
+  if ((splitAmongCardMembers && isCurrentlyShared) || (!isCurrentlyShared && userId === previousUserId)) return;
   select.disabled = true;
   let saved = false;
   try {
     await api(`/api/expenses/${encodeURIComponent(expense.id)}`, {
       method: "PATCH",
-      body: JSON.stringify({ userId })
+      body: JSON.stringify(splitAmongCardMembers ? { splitAmongCardMembers: true } : { userId })
     });
     saved = true;
     await refreshSession();
   } catch (error) {
-    if (!saved && select.isConnected) select.value = previousUserId || "";
+    if (!saved && select.isConnected) select.value = isCurrentlyShared ? "__split__" : previousUserId || "";
     alert(saved ? `A compra foi salva, mas a lista não pôde ser atualizada: ${error.message}` : error.message);
   } finally {
     if (select.isConnected) select.disabled = false;
@@ -946,20 +1030,25 @@ onSubmit("#expense-form", async event => {
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
   const id = form.get("id");
+  const splitAmongCardMembers = form.get("user") === "__split__";
+  const expenseData = {
+    description: form.get("description"),
+    amount: Number(form.get("amount")),
+    date: form.get("date"),
+    userId: splitAmongCardMembers ? null : form.get("user"),
+    cardId: form.get("card"),
+    categoryId: form.get("category") || null,
+    status: form.get("status"),
+    installments: Number(form.get("installments")),
+    splitAmongCardMembers
+  };
   try {
     await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {
       method: id ? "PATCH" : "POST",
-      body: JSON.stringify({
-        description: form.get("description"),
-        amount: Number(form.get("amount")),
-        date: form.get("date"),
-        userId: form.get("user"),
-        cardId: form.get("card"),
-        categoryId: form.get("category") || null,
-        status: form.get("status"),
-        installments: Number(form.get("installments"))
-      })
+      headers: id ? {} : getIdempotencyHeaders(formElement, expenseData),
+      body: JSON.stringify(expenseData)
     });
+    if (!id) clearIdempotencyKey(formElement);
     formElement.reset();
     $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
     $("#expense-modal").close();
@@ -1119,21 +1208,24 @@ $("#import-selected").addEventListener("click", async () => {
   button.textContent = "Importando…";
   $("#import-loading").hidden = false;
   try {
+    const requestBody = {
+      cardId: $("#import-card").value,
+      expenses: selected.map(row => ({
+        description: row.description,
+        amount: row.amount,
+        date: row.date,
+        installments: row.installments || 1,
+        amountIsInstallment: true,
+        installmentNumber: row.installmentNumber || 1,
+        installmentStartMonth: billMonth
+      }))
+    };
     const result = await api("/api/expenses/import", {
       method: "POST",
-      body: JSON.stringify({
-        cardId: $("#import-card").value,
-        expenses: selected.map(row => ({
-          description: row.description,
-          amount: row.amount,
-          date: row.date,
-          installments: row.installments || 1,
-          amountIsInstallment: true,
-          installmentNumber: row.installmentNumber || 1,
-          installmentStartMonth: billMonth
-        }))
-      })
+      headers: getIdempotencyHeaders(button, requestBody),
+      body: JSON.stringify(requestBody)
     });
+    clearIdempotencyKey(button);
     importedRows = [];
     $("#invoice-file").value = "";
     $("#file-name").textContent = result.alreadyTracked

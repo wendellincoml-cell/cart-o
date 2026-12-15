@@ -1,9 +1,12 @@
-const CACHE_NAME = "familia-cartoes-static-v2";
+const CACHE_NAME = "familia-cartoes-static-v3";
 const APP_SHELL = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
+  "/expense-dashboard.js",
+  "/expense-report.js",
+  "/expense-shares.js",
   "/manifest.webmanifest",
   "/icons/icon.svg",
   "/icons/icon-192.png",

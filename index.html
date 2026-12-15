@@ -20,6 +20,16 @@
     .chart-link { width:100%; padding:0; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
     .chart-link:hover { background:#faf9f6; }
     .chart-link:focus-visible { outline:2px solid var(--purple); outline-offset:3px; }
+    .expense-context { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 14px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--muted); font-size:12px; line-height:1.5; }
+    .expense-context button { flex:none; }
+    .monthly-report { margin-top:16px; }
+    .report-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
+    .report-grid h4 { margin:0 0 8px; font-size:13px; }
+    .report-table { width:100%; border-collapse:collapse; font-size:12px; }
+    .report-table th,.report-table td { padding:9px 8px; border-bottom:1px solid var(--line); text-align:left; }
+    .report-table th:last-child,.report-table td:last-child { text-align:right; }
+    .report-table th { color:var(--muted); font-size:11px; }
+    .report-table .empty { text-align:center; }
     .record-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:7px; }
     .text-action { border:0; background:transparent; color:#5d49bd; font-size:11px; font-weight:700; cursor:pointer; padding:2px; }
     .text-action.danger { color:#bd3f45; }
@@ -63,7 +73,7 @@
     .expense-filters input { width:100%; min-width:0; padding:9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); font:inherit; }
     .expense-filters button { white-space:nowrap; padding:9px 12px; }
     @media(max-width:980px) { .expense-filters { grid-template-columns:repeat(3,minmax(0,1fr)); } }
-    @media(max-width:720px) { .expense-filters { grid-template-columns:repeat(2,minmax(0,1fr)); } .expense-filters label:first-child, .expense-filters button { grid-column:1/-1; } }
+    @media(max-width:720px) { .expense-filters { grid-template-columns:repeat(2,minmax(0,1fr)); } .expense-filters label:first-child, .expense-filters button { grid-column:1/-1; } .report-grid { grid-template-columns:1fr; } .expense-context { align-items:flex-start; flex-direction:column; } }
     .loading-overlay { position:fixed; inset:0; z-index:20; display:grid; place-items:center; padding:20px; background:rgba(37,38,43,.55); }
     .loading-card { display:grid; justify-items:center; gap:12px; min-width:230px; padding:26px; border-radius:14px; background:#fff; box-shadow:0 12px 40px rgba(0,0,0,.2); font-weight:700; }
     .loading-spinner { width:34px; height:34px; border:4px solid var(--line); border-top-color:var(--purple); border-radius:50%; animation:spin .8s linear infinite; }
@@ -162,6 +172,13 @@
           <article class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Gastos por pessoa</h3></div></div><div id="user-chart" class="chart"></div></article>
           <article class="panel"><div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Previsto por cartão</h3></div></div><div id="card-chart" class="chart"></div></article>
         </div>
+        <article class="panel monthly-report">
+          <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Resumo mensal</h3></div><button type="button" class="secondary" id="download-monthly-report">Baixar CSV</button></div>
+          <div class="report-grid">
+            <section><h4>Por pessoa</h4><table class="report-table"><thead><tr><th>Pessoa</th><th>Compras</th><th>Total</th></tr></thead><tbody id="monthly-report-owners"></tbody></table></section>
+            <section><h4>Por cartão</h4><table class="report-table"><thead><tr><th>Cartão</th><th>Compras</th><th>Total</th></tr></thead><tbody id="monthly-report-cards"></tbody></table></section>
+          </div>
+        </article>
       </section>
 
       <section id="expenses" class="page">
@@ -169,6 +186,7 @@
           <button type="button" class="secondary active" data-expense-subpage="selection" aria-pressed="true">Seleção de compras</button>
           <button type="button" class="secondary" data-expense-subpage="mine" aria-pressed="false">Minhas compras</button>
         </div>
+        <div class="expense-context"><span id="expense-context-label" aria-live="polite"></span><button type="button" class="secondary" id="clear-all-expense-context" hidden>Limpar filtros</button></div>
         <div id="expense-selection" class="expense-subpage active">
           <div class="panel">
             <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3 id="selection-expense-title">Compras e parcelas</h3></div><div class="bulk-expense-actions"><button type="button" class="secondary" id="clear-expense-owner-filter" hidden>Limpar filtro</button><label><input id="select-all-expenses" type="checkbox" /> Selecionar todas</label><button id="claim-selected-expenses" class="secondary" disabled>Selecionar para mim</button><button id="delete-selected-expenses" class="secondary bulk-delete-button" disabled>Excluir selecionadas</button></div></div>

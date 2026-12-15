@@ -1,5 +1,6 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -156,27 +157,37 @@ test("invoice imports are unassigned and saved as a single transaction", async (
   assert.equal(invalid.status, 400);
   assert.equal(await db.get("SELECT id FROM expenses WHERE description = ?", ["Importação não deve persistir"]), undefined);
 
+  const importKey = randomUUID();
+  const importBody = {
+    cardId: session.cards[0].id,
+    expenses: [
+      {
+        description: `Compra importada ${process.pid}`,
+        amount: 35.9,
+        date: "2026-10-10",
+        installments: 10,
+        amountIsInstallment: true,
+        installmentNumber: 3,
+        installmentStartMonth: "2026-12"
+      },
+      { description: `Outra compra importada ${process.pid}`, amount: 80, date: "2026-12-11", installments: 1 }
+    ]
+  };
   const response = await fetch(`${baseUrl}/api/expenses/import`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: cookie },
-    body: JSON.stringify({
-      cardId: session.cards[0].id,
-      expenses: [
-        {
-          description: `Compra importada ${process.pid}`,
-          amount: 35.9,
-          date: "2026-10-10",
-          installments: 10,
-          amountIsInstallment: true,
-          installmentNumber: 3,
-          installmentStartMonth: "2026-12"
-        },
-        { description: `Outra compra importada ${process.pid}`, amount: 80, date: "2026-12-11", installments: 1 }
-      ]
-    })
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": importKey },
+    body: JSON.stringify(importBody)
   });
   assert.equal(response.status, 201);
   assert.deepEqual(await response.json(), { imported: 2, alreadyTracked: 0 });
+  const replay = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": importKey },
+    body: JSON.stringify(importBody)
+  });
+  assert.equal(replay.status, 201);
+  assert.equal(replay.headers.get("Idempotency-Replayed"), "true");
+  assert.deepEqual(await replay.json(), { imported: 2, alreadyTracked: 0 });
   const imported = await db.get(`
     SELECT id, user_id, card_id, amount, installments, amount_is_installment,
            installment_start_month, installment_start_number
@@ -198,7 +209,7 @@ test("invoice imports are unassigned and saved as a single transaction", async (
 
   const nextStatement = await fetch(`${baseUrl}/api/expenses/import`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: cookie },
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
       cardId: session.cards[0].id,
       expenses: [{
@@ -223,7 +234,7 @@ test("authenticated user can create an expense", async () => {
   const cards = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
   const response = await fetch(`${baseUrl}/api/expenses`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: cookie },
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
       description: "Teste automatizado",
       amount: 125.5,
@@ -238,6 +249,90 @@ test("authenticated user can create an expense", async () => {
   const expense = await response.json();
   assert.equal(expense.description, "Teste automatizado");
   assert.equal(expense.installments, 2);
+});
+
+test("repeated expense creation with the same idempotency key creates one record", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(response => response.json());
+  const description = `Compra idempotente ${process.pid}`;
+  const body = {
+    description,
+    amount: 42.5,
+    date: "2026-12-10",
+    userId: session.user.id,
+    cardId: session.cards[0].id,
+    installments: 1
+  };
+  const key = randomUUID();
+  const create = () => fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": key
+    },
+    body: JSON.stringify(body)
+  });
+  const responses = await Promise.all([create(), create()]);
+  assert.deepEqual(responses.map(response => response.status), [201, 201]);
+  const created = await Promise.all(responses.map(response => response.json()));
+  assert.equal(created[0].id, created[1].id);
+  assert.equal(responses.filter(response => response.headers.get("Idempotency-Replayed") === "true").length, 1);
+  assert.equal(await db.get("SELECT COUNT(*) AS count FROM expenses WHERE description = ?", [description]).then(row => row.count), 1);
+
+  const conflicting = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": key
+    },
+    body: JSON.stringify({ ...body, description: `${description} alterada` })
+  });
+  assert.equal(conflicting.status, 409);
+});
+
+test("purchase can be split among users authorized for its card", async () => {
+  const description = `Compra compartilhada ${process.pid}`;
+  const imported = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      cardId: "card-nubank",
+      expenses: [{ description, amount: 10.01, date: "2026-12-10", installments: 1 }]
+    })
+  });
+  assert.equal(imported.status, 201);
+  const expense = await db.get("SELECT id FROM expenses WHERE description = ?", [description]);
+
+  const split = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ splitAmongCardMembers: true })
+  });
+  assert.equal(split.status, 200);
+  const sharedExpense = await split.json();
+  assert.deepEqual(sharedExpense.shares.map(share => share.userId), ["user-ana", "user-voce"]);
+  assert.deepEqual(sharedExpense.shares.map(share => share.amount), [5.01, 5]);
+  assert.equal(sharedExpense.shares.reduce((sum, share) => sum + share.amount, 0), 10.01);
+  assert.equal(await db.get("SELECT user_id FROM expenses WHERE id = ?", [expense.id]).then(row => row.user_id), null);
+
+  const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
+  const memberExpense = memberSession.expenses.find(item => item.id === expense.id);
+  assert.deepEqual(memberExpense.shares.map(share => share.userId), ["user-ana", "user-voce"]);
+
+  const assignToMember = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: JSON.stringify({ userId: "user-ana" })
+  });
+  assert.equal(assignToMember.status, 200);
+  const assignedExpense = await assignToMember.json();
+  assert.equal(assignedExpense.userId, "user-ana");
+  assert.deepEqual(assignedExpense.shares, []);
 });
 
 test("login rejects invalid credentials", async () => {
@@ -285,7 +380,7 @@ test("member cannot create an expense for another member", async () => {
   const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(response => response.json());
   const response = await fetch(`${baseUrl}/api/expenses`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    headers: { "Content-Type": "application/json", Cookie: memberCookie, "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
       description: "Compra da Ana",
       amount: 80,
@@ -315,7 +410,7 @@ test("member can assign unassigned purchases to themselves but not another membe
   const description = `Compra sem responsável ${process.pid}`;
   const imported = await fetch(`${baseUrl}/api/expenses/import`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: cookie },
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
     body: JSON.stringify({
       cardId: "card-nubank",
       expenses: [{ description, amount: 45, date: "2026-12-10", installments: 1 }]
@@ -396,7 +491,7 @@ test("administrator can bulk delete selected purchases", async () => {
   const created = await Promise.all(["Exclusão em lote 1", "Exclusão em lote 2"].map(description =>
     fetch(`${baseUrl}/api/expenses`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: cookie },
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
       body: JSON.stringify({
         description,
         amount: 25,
