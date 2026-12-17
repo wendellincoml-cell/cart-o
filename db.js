@@ -211,6 +211,8 @@ await db.exec(`
     installment_start_number INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'planned',
     created_at TEXT NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT,
     FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id),
     FOREIGN KEY (card_id) REFERENCES cards(id),
@@ -256,6 +258,8 @@ if (usingPostgres) {
   await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS amount_is_installment BOOLEAN NOT NULL DEFAULT FALSE");
   await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS installment_start_month TEXT");
   await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS installment_start_number INTEGER NOT NULL DEFAULT 1");
+  await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS deleted_at TEXT");
+  await db.exec("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS deleted_by TEXT");
   const expenseUserColumn = await db.get(`
     SELECT is_nullable FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'expenses' AND column_name = 'user_id'
@@ -307,6 +311,12 @@ if (usingPostgres) {
   }
   if (!migratedExpenseColumns.some(column => column.name === "installment_start_number")) {
     await db.exec("ALTER TABLE expenses ADD COLUMN installment_start_number INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!migratedExpenseColumns.some(column => column.name === "deleted_at")) {
+    await db.exec("ALTER TABLE expenses ADD COLUMN deleted_at TEXT");
+  }
+  if (!migratedExpenseColumns.some(column => column.name === "deleted_by")) {
+    await db.exec("ALTER TABLE expenses ADD COLUMN deleted_by TEXT");
   }
 }
 

@@ -45,6 +45,10 @@
     .bulk-expense-actions label { display:flex; align-items:center; gap:7px; margin:0; font-size:12px; font-weight:650; cursor:pointer; }
     .bulk-expense-actions input { width:17px; height:17px; margin:0; accent-color:var(--purple); }
     .bulk-delete-button { padding:9px 12px; background:#fff2f1; color:#bd3f45; }
+    .toast-action { margin-left:14px; border:0; background:transparent; color:#c4b5fd; font:inherit; font-weight:800; cursor:pointer; padding:4px 2px; }
+    .trash-item { opacity:.92; }
+    .trash-actions { justify-content:flex-start; margin-top:8px; }
+    .trash-actions .text-action { font-size:12px; padding:6px 2px; }
     .expense-subnav { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
     .expense-subnav button.active { background:#f1effa; border-color:#ded9f3; color:#5d49bd; }
     .expense-subpage { display:none; }
@@ -211,6 +215,7 @@
         <div class="expense-subnav" aria-label="Páginas de compras">
           <button type="button" class="secondary active" data-expense-subpage="selection" aria-pressed="true">Seleção de compras</button>
           <button type="button" class="secondary" data-expense-subpage="mine" aria-pressed="false">Minhas compras</button>
+          <button type="button" class="secondary" data-expense-subpage="trash" aria-pressed="false">Lixeira</button>
         </div>
         <div class="expense-context"><span id="expense-context-label" aria-live="polite"></span><button type="button" class="secondary" id="clear-all-expense-context" hidden>Limpar filtros</button></div>
         <div id="expense-selection" class="expense-subpage active">
@@ -220,6 +225,13 @@
             <div class="expense-filters" aria-label="Filtros de compras"><label>Nome ou descrição<input class="expense-filter" id="expense-filter-name" type="search" placeholder="Ex.: mercado" /></label><label id="expense-owner-filter-control" hidden>Responsável<select id="expense-filter-owner"><option value="__all__">Todos os responsáveis</option></select></label><label>Valor mínimo<input class="expense-filter" id="expense-filter-minimum" type="number" min="0" step="0.01" placeholder="R$ 0,00" /></label><label>Valor máximo<input class="expense-filter" id="expense-filter-maximum" type="number" min="0" step="0.01" placeholder="R$ 0,00" /></label><label>Compra a partir de<input class="expense-filter" id="expense-filter-from" type="date" /></label><label>Compra até<input class="expense-filter" id="expense-filter-to" type="date" /></label><button id="clear-expense-filters" class="secondary" type="button">Limpar filtros</button></div>
             <div class="expenses-total"><span>Total exibido (<span id="expenses-visible-count">0</span>)</span><strong id="expenses-total">R$ 0,00</strong></div>
             <div id="all-expenses" class="expense-list"></div>
+          </div>
+        </div>
+        <div id="expense-trash" class="expense-subpage">
+          <div class="panel">
+            <div class="panel-head"><div><p class="eyebrow">COMPRAS EXCLUÍDAS</p><h3>Lixeira</h3></div></div>
+            <p class="field-hint">Compras excluídas ficam aqui, fora dos totais, até serem restauradas ou excluídas definitivamente.</p>
+            <div id="trash-expenses-list" class="expense-list"></div>
           </div>
         </div>
         <div id="my-expenses" class="expense-subpage">
@@ -297,7 +309,7 @@
       <div class="modal-actions"><button type="button" class="primary" data-close>Entendi</button></div>
     </div>
   </dialog>
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden><span id="toast-message"></span><button type="button" id="toast-action" class="toast-action" hidden>Desfazer</button></div>
   <script type="module" src="app.js"></script>
 </body>
 </html>

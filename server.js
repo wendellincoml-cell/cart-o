@@ -252,7 +252,7 @@ const familyStatement = async (familyId, requester) => {
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
         JOIN cards ON cards.id = expenses.card_id
-        WHERE expenses.family_id = ?
+        WHERE expenses.family_id = ? AND expenses.deleted_at IS NULL
       `, [familyId])
     : await db.all(`
         SELECT expenses.id, expenses.description, expenses.amount,
@@ -266,7 +266,7 @@ const familyStatement = async (familyId, requester) => {
         FROM expenses
         LEFT JOIN users ON users.id = expenses.user_id
         JOIN cards ON cards.id = expenses.card_id
-        WHERE expenses.family_id = ?
+        WHERE expenses.family_id = ? AND expenses.deleted_at IS NULL
           AND (
             expenses.user_id = ?
             OR (expenses.user_id IS NULL AND NOT EXISTS (
@@ -287,7 +287,7 @@ const familyStatement = async (familyId, requester) => {
         FROM expense_shares shares
         JOIN users ON users.id = shares.user_id
         JOIN expenses ON expenses.id = shares.expense_id
-        WHERE expenses.family_id = ?
+        WHERE expenses.family_id = ? AND expenses.deleted_at IS NULL
         ORDER BY shares.expense_id, shares.user_id
       `, [familyId])
     : await db.all(`
@@ -296,7 +296,7 @@ const familyStatement = async (familyId, requester) => {
         FROM expense_shares shares
         JOIN users ON users.id = shares.user_id
         JOIN expenses ON expenses.id = shares.expense_id
-        WHERE expenses.family_id = ?
+        WHERE expenses.family_id = ? AND expenses.deleted_at IS NULL
           AND shares.user_id = ?
         ORDER BY shares.expense_id, shares.user_id
       `, [familyId, requester.id]);
@@ -308,6 +308,45 @@ const familyStatement = async (familyId, requester) => {
   }
   for (const expense of expenseRows) expense.shares = sharesByExpense.get(expense.id) || [];
   const visibleExpenses = expenseRows.map(expense => sanitizeExpenseForRequester(expense, requester));
+  // Lixeira: admin vê todas as excluídas da família; membro só as próprias
+  // (mesma regra de quem pode excluir/restaurar), sem valores de outros.
+  const deletedRows = await db.all(`
+    SELECT expenses.id, expenses.description, expenses.amount,
+           expenses.purchase_date AS date, expenses.user_id AS "userId",
+           users.name AS "userName", expenses.card_id AS "cardId",
+           cards.name AS "cardName",
+           expenses.category_id AS "categoryId", expenses.installments, expenses.status,
+           expenses.amount_is_installment AS "amountIsInstallment",
+           expenses.installment_start_month AS "installmentStartMonth",
+           expenses.installment_start_number AS "installmentStartNumber",
+           expenses.deleted_at AS "deletedAt", expenses.deleted_by AS "deletedBy",
+           deleter.name AS "deletedByName"
+    FROM expenses
+    LEFT JOIN users ON users.id = expenses.user_id
+    LEFT JOIN users deleter ON deleter.id = expenses.deleted_by
+    JOIN cards ON cards.id = expenses.card_id
+    WHERE expenses.family_id = ? AND expenses.deleted_at IS NOT NULL
+      ${requester.role === "admin" ? "" : "AND expenses.user_id = ?"}
+    ORDER BY expenses.deleted_at DESC
+  `, requester.role === "admin" ? [familyId] : [familyId, requester.id]);
+  const deletedShareRows = deletedRows.length ? await db.all(`
+    SELECT shares.expense_id AS "expenseId", shares.user_id AS "userId",
+           users.name AS "userName", shares.amount
+    FROM expense_shares shares
+    JOIN users ON users.id = shares.user_id
+    JOIN expenses ON expenses.id = shares.expense_id
+    WHERE expenses.family_id = ? AND expenses.deleted_at IS NOT NULL
+      ${requester.role === "admin" ? "" : "AND shares.user_id = ?"}
+    ORDER BY shares.expense_id, shares.user_id
+  `, requester.role === "admin" ? [familyId] : [familyId, requester.id]) : [];
+  const deletedSharesByExpense = new Map();
+  for (const share of deletedShareRows) {
+    const shares = deletedSharesByExpense.get(share.expenseId) || [];
+    shares.push({ userId: share.userId, userName: share.userName, amount: share.amount });
+    deletedSharesByExpense.set(share.expenseId, shares);
+  }
+  for (const expense of deletedRows) expense.shares = deletedSharesByExpense.get(expense.id) || [];
+  const deletedExpenses = deletedRows.map(expense => sanitizeExpenseForRequester(expense, requester));
   const budgets = requester.role === "admin"
     ? await db.all(`
         SELECT id, category_id AS "categoryId", user_id AS "userId", month, amount
@@ -326,7 +365,7 @@ const familyStatement = async (familyId, requester) => {
         WHERE payments.family_id = ?
       `, [familyId])
     : [];
-  return { users, familyMembers, cards, categories, expenses: visibleExpenses, budgets, invoicePayments };
+  return { users, familyMembers, cards, categories, expenses: visibleExpenses, deletedExpenses, budgets, invoicePayments };
 };
 
 const hasCardAccess = async (user, cardId) => user.role === "admin" ||
@@ -390,7 +429,7 @@ const getExpenseWithShares = async (tx, expenseId, requester) => {
            expenses.installments, expenses.status
     FROM expenses
     JOIN cards ON cards.id = expenses.card_id
-    WHERE expenses.id = ?
+    WHERE expenses.id = ? AND expenses.deleted_at IS NULL
   `, [expenseId]);
   if (!expense) return undefined;
   expense.shares = await tx.all(`
@@ -857,7 +896,7 @@ app.post("/api/cards/:id/invoice-payments", requireAuth, requireAdmin, async (re
              installment_start_month AS "installmentStartMonth",
              installment_start_number AS "installmentStartNumber"
       FROM expenses
-      WHERE family_id = ? AND card_id = ?
+      WHERE family_id = ? AND card_id = ? AND deleted_at IS NULL
     `, [req.user.family_id, card.id]);
     const paidAmountCents = getMonthExpenseRows(expenses, invoiceMonth)
       .reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0);
@@ -1066,7 +1105,7 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
           SELECT description, amount, purchase_date, installments,
                  installment_start_month, installment_start_number
           FROM expenses
-          WHERE family_id = ? AND card_id = ? AND amount_is_installment = TRUE
+          WHERE family_id = ? AND card_id = ? AND deleted_at IS NULL AND amount_is_installment = TRUE
             AND amount = ? AND purchase_date = ? AND installments = ?
         `, [
           req.user.family_id, cardId, purchase.amount, purchase.date, purchase.installments
@@ -1115,7 +1154,7 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
 });
 
 app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
-  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NULL", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
   const currentShares = await db.all(
     "SELECT user_id AS \"userId\" FROM expense_shares WHERE expense_id = ? ORDER BY user_id",
@@ -1223,7 +1262,7 @@ app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
   const ids = [...new Set(req.body.ids.map(id => id.trim()))];
   const result = await db.transaction(async tx => {
     for (const id of ids) {
-      const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
+      const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NULL", [id, req.user.family_id]);
       if (!expense) return { error: "Uma ou mais compras selecionadas não foram encontradas.", status: 404 };
       if (req.user.role !== "admin") {
         const shared = await tx.get("SELECT expense_id FROM expense_shares WHERE expense_id = ? LIMIT 1", [id]);
@@ -1255,7 +1294,7 @@ app.post("/api/expenses/bulk-delete", requireAuth, async (req, res) => {
   const ids = [...new Set(req.body.ids.map(id => id.trim()))];
   const result = await db.transaction(async tx => {
     for (const id of ids) {
-      const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
+      const expense = await tx.get("SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NULL", [id, req.user.family_id]);
       if (!expense) return { error: "Uma ou mais compras selecionadas não foram encontradas.", status: 404 };
       if (req.user.role !== "admin") {
         if (expense.user_id !== req.user.id) {
@@ -1266,8 +1305,12 @@ app.post("/api/expenses/bulk-delete", requireAuth, async (req, res) => {
         }
       }
     }
+    const deletedAt = new Date().toISOString();
     for (const id of ids) {
-      await tx.run("DELETE FROM expenses WHERE id = ? AND family_id = ?", [id, req.user.family_id]);
+      await tx.run(
+        "UPDATE expenses SET deleted_at = ?, deleted_by = ? WHERE id = ? AND family_id = ? AND deleted_at IS NULL",
+        [deletedAt, req.user.id, id, req.user.family_id]
+      );
     }
     return { deleted: ids.length };
   });
@@ -1276,7 +1319,7 @@ app.post("/api/expenses/bulk-delete", requireAuth, async (req, res) => {
 });
 
 app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
-  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NULL", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
   if (expense.user_id !== req.user.id && !await hasCardAccess(req.user, expense.card_id)) {
     return res.status(404).json({ error: "Compra não encontrada." });
@@ -1284,8 +1327,85 @@ app.delete("/api/expenses/:id", requireAuth, async (req, res) => {
   if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
     return res.status(403).json({ error: "Você só pode excluir suas próprias compras." });
   }
-  const result = await db.run("DELETE FROM expenses WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
+  const deletedAt = new Date().toISOString();
+  const result = await db.run(
+    "UPDATE expenses SET deleted_at = ?, deleted_by = ? WHERE id = ? AND family_id = ? AND deleted_at IS NULL",
+    [deletedAt, req.user.id, req.params.id, req.user.family_id]
+  );
   if (!result.changes) return res.status(404).json({ error: "Compra não encontrada." });
+  res.json({ ok: true, deletedAt });
+});
+
+// Restaurar da lixeira: mesma regra de permissão da exclusão (admin qualquer
+// compra da família; membro só as próprias). A compra volta exatamente como
+// estava, com parcelas e divisões preservadas pelo soft delete.
+const getDeletedExpenseForRestore = async (req, res) => {
+  const expense = await db.get(
+    "SELECT * FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NOT NULL",
+    [req.params.id, req.user.family_id]
+  );
+  if (!expense) {
+    res.status(404).json({ error: "Compra excluída não encontrada." });
+    return null;
+  }
+  if (req.user.role !== "admin" && expense.user_id !== req.user.id) {
+    const visible = expense.user_id === req.user.id || await hasCardAccess(req.user, expense.card_id);
+    res.status(visible ? 403 : 404).json({
+      error: visible ? "Você só pode restaurar suas próprias compras." : "Compra excluída não encontrada."
+    });
+    return null;
+  }
+  return expense;
+};
+
+app.post("/api/expenses/:id/restore", requireAuth, async (req, res) => {
+  const expense = await getDeletedExpenseForRestore(req, res);
+  if (!expense) return;
+  await db.run(
+    "UPDATE expenses SET deleted_at = NULL, deleted_by = NULL WHERE id = ? AND family_id = ? AND deleted_at IS NOT NULL",
+    [expense.id, req.user.family_id]
+  );
+  res.json(await getExpenseWithShares(db, expense.id, req.user));
+});
+
+app.post("/api/expenses/bulk-restore", requireAuth, async (req, res) => {
+  if (!Array.isArray(req.body.ids) || req.body.ids.length === 0 || req.body.ids.some(id => typeof id !== "string" || !id.trim())) {
+    return res.status(400).json({ error: "Selecione ao menos uma compra válida para restaurar." });
+  }
+  const ids = [...new Set(req.body.ids.map(id => id.trim()))];
+  const result = await db.transaction(async tx => {
+    for (const id of ids) {
+      const expense = await tx.get(
+        "SELECT id, user_id, card_id FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NOT NULL",
+        [id, req.user.family_id]
+      );
+      if (!expense) return { error: "Uma ou mais compras excluídas não foram encontradas.", status: 404 };
+      if (req.user.role !== "admin") {
+        if (expense.user_id !== req.user.id) {
+          return { error: "Você só pode restaurar suas próprias compras.", status: 403 };
+        }
+        if (!await tx.get("SELECT card_id FROM user_card_access WHERE user_id = ? AND card_id = ?", [req.user.id, expense.card_id])) {
+          return { error: "Uma ou mais compras excluídas não foram encontradas.", status: 404 };
+        }
+      }
+    }
+    for (const id of ids) {
+      await tx.run(
+        "UPDATE expenses SET deleted_at = NULL, deleted_by = NULL WHERE id = ? AND family_id = ? AND deleted_at IS NOT NULL",
+        [id, req.user.family_id]
+      );
+    }
+    return { restored: ids.length };
+  });
+  if (result.error) return res.status(result.status).json({ error: result.error });
+  res.json(result);
+});
+
+// Exclusão definitiva só a partir da lixeira, com a mesma permissão.
+app.delete("/api/expenses/:id/permanent", requireAuth, async (req, res) => {
+  const expense = await getDeletedExpenseForRestore(req, res);
+  if (!expense) return;
+  await db.run("DELETE FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NOT NULL", [expense.id, req.user.family_id]);
   res.json({ ok: true });
 });
 
