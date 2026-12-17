@@ -96,9 +96,9 @@ test("custom split rounding keeps the installment sum exact", () => {
       { userId: "user-c", amount: 33.34 }
     ]
   };
-  const shares = getInstallmentShares(expense, { number: 1, count: 3, amount: 33.33 });
+  const shares = getInstallmentShares(expense, { number: 1, count: 3, amount: 33.34 });
   assert.equal(
-    Math.round(shares.reduce((sum, share) => sum + share.amount, 0) * 100), 3333);
+    Math.round(shares.reduce((sum, share) => sum + share.amount, 0) * 100), 3334);
 });
 
 // Regressão do caso SHOPPING DA MU: compra manual de R$ 191,72 em 4x, já na
@@ -169,4 +169,61 @@ test("split preview follows custom amounts and imported installment basis", () =
     referenceMonth: "2026-12",
     shares: [{ userId: "user-a", amount: 191.72 }]
   }), null);
+});
+
+test("cumulative allocation: R$ 100 in 12x split by 5 closes for admin and member", async () => {
+  const { installmentForMonth, installmentAmountCents } =
+    await import("../expense-installments.js");
+  const { getOwnMonthlyShares, getSplitInstallmentPreview, rescaleShares } =
+    await import("../expense-shares.js");
+  const participants = ["user-a", "user-b", "user-c", "user-d", "user-e"];
+  const expense = {
+    amount: 100,
+    installments: 12,
+    date: "2026-01-10",
+    shares: participants.map(userId => ({ userId, amount: 20 }))
+  };
+  const totals = Object.fromEntries(participants.map(userId => [userId, 0]));
+  for (let index = 0; index < 12; index++) {
+    const month = `2026-${String(index + 1).padStart(2, "0")}`;
+    const installment = installmentForMonth(expense, month);
+    const shares = getInstallmentShares(expense, installment);
+    // Soma das partes no mês = parcela exata.
+    assert.equal(
+      shares.reduce((sum, share) => sum + Math.round(share.amount * 100), 0),
+      Math.round(installment.amount * 100));
+    for (const share of shares) totals[share.userId] += Math.round(share.amount * 100);
+    // Membro vê o mesmo valor do admin em cada mês.
+    for (const userId of participants) {
+      const own = getOwnMonthlyShares(expense, userId)
+        .find(entry => entry.number === installment.number);
+      assert.equal(own.amount, shares.find(share => share.userId === userId).amount);
+    }
+  }
+  // Soma final por pessoa = parte gravada, sem centavo perdido/ganho.
+  assert.deepEqual(totals, Object.fromEntries(participants.map(userId => [userId, 2000])));
+  // Prévia do formulário = valor final do mês.
+  const preview = getSplitInstallmentPreview({
+    amount: 100, installments: 12, currentInstallment: 1,
+    referenceMonth: "2026-01", shares: expense.shares
+  });
+  assert.deepEqual(
+    preview.monthlyShares.map(share => share.amount),
+    getInstallmentShares(expense, installmentForMonth(expense, "2026-01"))
+      .map(share => share.amount));
+  // Parcelas sem concentrar na última e sem negativa.
+  assert.deepEqual([1, 2, 3].map(number => installmentAmountCents(85510, 3, number)),
+    [28504, 28503, 28503]);
+  const tiny = Array.from({ length: 36 }, (_, index) =>
+    installmentAmountCents(100, 36, index + 1));
+  assert.equal(tiny.reduce((sum, cents) => sum + cents, 0), 100);
+  assert.ok(tiny.every(cents => cents >= 0));
+  assert.ok(Math.max(...tiny) - Math.min(...tiny) <= 1);
+  // Edição preserva proporção; participante zerado é recusado.
+  assert.deepEqual(
+    rescaleShares([{ userId: "a", amount: 33.34 }, { userId: "b", amount: 33.33 },
+      { userId: "c", amount: 33.33 }], 200).map(share => share.amount),
+    [66.68, 66.66, 66.66]);
+  assert.equal(rescaleShares(
+    [{ userId: "a", amount: 99.99 }, { userId: "b", amount: 0.01 }], 0.02), null);
 });

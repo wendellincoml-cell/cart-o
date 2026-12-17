@@ -62,8 +62,11 @@ test("monthly CSV escapes text and formats Brazilian decimal values", () => {
     cards
   );
   const csv = buildMonthlyReportCsv(report, "2026-02");
-  assert.match(csv, /"2026-02";"Pessoa";"Ana ""A""";"1";"50,00"/);
-  assert.match(csv, /"2026-02";"Cartão";"Cartão dois";"1";"25,50"/);
+  assert.match(csv, /"Visão: por pessoa \(participações\)"/);
+  assert.match(csv, /"Ana ""A""";"1";"50,00"/);
+  assert.match(csv, /"Visão: por cartão \(compras\)"/);
+  assert.match(csv, /"Cartão dois";"1";"25,50"/);
+  assert.match(csv, /Não some as duas seções/);
 });
 
 test("member report from sanitized rows totals only the member share", () => {
@@ -82,9 +85,9 @@ test("member report from sanitized rows totals only the member share", () => {
   const report = buildMonthlyReport(getDashboardRows(memberExpenses, "2026-02"), users, cards);
   assert.deepEqual(report.owners.map(row => [row.user.name, row.count, row.total]),
     [['Ana "A"', 2, 130]]);
+  // Cartão fora do escopo das linhas não entra zerado no resumo.
   assert.deepEqual(report.cards.map(row => [row.card.name, row.count, row.total]), [
-    ["Cartão um", 2, 130],
-    ["Cartão dois", 0, 0]
+    ["Cartão um", 2, 130]
   ]);
 });
 
@@ -102,4 +105,44 @@ test("card summary includes a share on a card the member cannot access", () => {
     ["Cartão dois", 0, 0],
     ["Cartão do admin", 1, 50]
   ]);
+});
+
+test("invoice balance shows pending difference after paying, with partial payments", async () => {
+  const { invoiceBalance } = await import("../expense-dashboard.js");
+  const rows = getDashboardRows([
+    { id: "a", date: "2026-02-03", amount: 6055.26, installments: 1,
+      userId: "user-ana", cardId: "card-one", shares: [] }
+  ], "2026-02");
+  const payment = [{ cardId: "card-one", invoiceMonth: "2026-02", paidAmountCents: 605526 }];
+  assert.equal(invoiceBalance(rows, payment, "card-one", "2026-02").open, 0);
+  // Lançar depois de pagar: saldo pendente aparece.
+  const withExtra = getDashboardRows([
+    { id: "a", date: "2026-02-03", amount: 6055.26, installments: 1,
+      userId: "user-ana", cardId: "card-one", shares: [] },
+    { id: "b", date: "2026-02-04", amount: 70, installments: 1,
+      userId: null, cardId: "card-one", shares: [] }
+  ], "2026-02");
+  assert.equal(invoiceBalance(withExtra, payment, "card-one", "2026-02").open, 70);
+  // Pagamento parcial: aberto = total − pago.
+  const partial = [{ cardId: "card-one", invoiceMonth: "2026-02", paidAmountCents: 100000 }];
+  const balance = invoiceBalance(rows, partial, "card-one", "2026-02");
+  assert.deepEqual([balance.gross, balance.paid, balance.open], [6055.26, 1000, 5055.26]);
+});
+
+test("report owners and cards close on the same total, including credits", () => {
+  const rows = getDashboardRows([
+    { id: "buy", date: "2026-02-03", amount: 100, installments: 1,
+      userId: null, cardId: "card-one",
+      shares: [{ userId: "user-ana", userName: "Ana", amount: 60 },
+               { userId: "user-bia", userName: "Bia", amount: 40 }] },
+    { id: "credit", date: "2026-02-04", amount: -30, installments: 1,
+      amountIsInstallment: true, installmentStartMonth: "2026-02",
+      installmentStartNumber: 1, userId: null, cardId: "card-one", shares: [] }
+  ], "2026-02");
+  const report = buildMonthlyReport(rows, users, cards, { month: "2026-02", payments: [] });
+  const ownersTotal = report.owners.reduce((sum, row) => sum + Math.round(row.total * 100), 0);
+  const cardsTotal = report.cards.reduce((sum, row) => sum + Math.round(row.total * 100), 0);
+  assert.equal(ownersTotal, 7000);
+  assert.equal(cardsTotal, 7000);
+  assert.ok(report.owners.some(row => row.user.id === "" && row.total === -30));
 });

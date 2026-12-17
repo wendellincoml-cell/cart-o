@@ -6,8 +6,9 @@ import fs from "node:fs";
 import path from "node:path";
 import bcrypt from "bcryptjs";
 import { db } from "./db.js";
-import { getMonthExpenseRows } from "./expense-dashboard.js";
-import { splitAmountEqually } from "./expense-shares.js";
+import { getMonthExpenseRows, invoiceBalance } from "./expense-dashboard.js";
+import { getOwnMonthlyShares, rescaleShares, splitAmountEqually } from "./expense-shares.js";
+import { installmentAmountCents, toCents } from "./expense-installments.js";
 import { createOpaqueToken, createRateLimiter, hashToken } from "./security.js";
 import { sendPasswordResetEmail } from "./password-reset-email.js";
 
@@ -200,7 +201,15 @@ const sanitizeExpenseForRequester = (expense, requester) => {
   if (!expense || requester?.role === "admin" || !expense.shares?.length) return expense;
   const ownShare = expense.shares.find(share => share.userId === requester.id);
   if (!ownShare) return { ...expense, amount: 0, userName: null, shares: [] };
-  return { ...expense, amount: ownShare.amount, userName: null, shares: [ownShare] };
+  // Só os valores mensais da própria parte: iguais aos que o admin vê em
+  // cada mês, sem enviar valores/nomes dos outros participantes.
+  return {
+    ...expense,
+    amount: ownShare.amount,
+    userName: null,
+    shares: [ownShare],
+    ownMonthlyShares: getOwnMonthlyShares(expense, requester.id)
+  };
 };
 
 const familyStatement = async (familyId, requester) => {
@@ -431,9 +440,10 @@ const parseSplitShares = async (familyId, value, totalAmount) => {
   }
   const cents = shares.map(share => Math.round(share.amount * 100));
   if (shares.some((share, index) =>
-    !Number.isFinite(share.amount) || share.amount <= 0 ||
+    !Number.isFinite(share.amount) || share.amount === 0 ||
+    Math.sign(share.amount) !== Math.sign(Number(totalAmount)) ||
     Math.abs(share.amount * 100 - cents[index]) > 0.001)) {
-    return { error: "Cada participante da divisão precisa de um valor maior que zero." };
+    return { error: "Cada participante da divisão precisa de um valor diferente de zero, no mesmo sinal do valor da compra." };
   }
   if (cents.reduce((sum, value) => sum + value, 0) !== Math.round(Number(totalAmount) * 100)) {
     return { error: "A soma dos valores da divisão precisa fechar com o valor da compra." };
@@ -451,6 +461,15 @@ const parseSplitShares = async (familyId, value, totalAmount) => {
 };
 
 const MAX_INSTALLMENTS = 36;
+
+// Dinheiro entra sempre em centavos inteiros: fração de centavo (10,005)
+// é rejeitada na API em vez de arredondar em pontos diferentes da tela,
+// da parcela e da divisão.
+const isCentAmount = value =>
+  Number.isFinite(Number(value)) &&
+  Math.abs(Number(value) * 100 - Math.round(Number(value) * 100)) < 0.001;
+const equalSplitHasZeroParticipant = (amount, participantCount) =>
+  participantCount > 0 && Math.abs(toCents(amount)) < participantCount;
 
 // Parcelamento livre: número de parcelas inteiro (1–36), parcela atual e o
 // mês da fatura em que ela cai — assim uma compra antiga já em andamento
@@ -1045,58 +1064,124 @@ app.delete("/api/cards/:id", requireAuth, requireAdmin, async (req, res) => {
   res.json({ ok: true });
 });
 
+// Pagamento de fatura: saldo em aberto = total atual do mês/cartão −
+// pagamentos registrados. Aceita pagamento parcial e complementar (o
+// registro acumula), e desfazer apaga o registro. Lançar/excluir depois
+// de pagar mostra a diferença pendente, sem congelar em R$ 0.
+const currentInvoiceMonth = () =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit"
+  }).format(new Date()).slice(0, 7);
+
+const readInvoicePayment = async (tx, cardId, invoiceMonth) => tx.get(`
+  SELECT payments.id, payments.card_id AS "cardId",
+         payments.invoice_month AS "invoiceMonth",
+         payments.paid_amount_cents AS "paidAmountCents",
+         payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
+         users.name AS "paidByName"
+  FROM invoice_payments payments
+  LEFT JOIN users ON users.id = payments.paid_by
+  WHERE payments.card_id = ? AND payments.invoice_month = ?
+`, [cardId, invoiceMonth]);
+
 app.post("/api/cards/:id/invoice-payments", requireAuth, requireAdmin, async (req, res) => {
   const invoiceMonth = String(req.body.month || "");
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(invoiceMonth)) {
     return res.status(400).json({ error: "Informe um mês de fatura válido." });
+  }
+  if (invoiceMonth > currentInvoiceMonth() && req.body.confirmFutureMonth !== true) {
+    return res.status(400).json({
+      error: "Esta fatura é de um mês futuro. Confirme explicitamente para registrar o pagamento mesmo assim.",
+      requiresFutureMonthConfirmation: true
+    });
   }
   const card = await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [
     req.params.id,
     req.user.family_id
   ]);
   if (!card) return res.status(404).json({ error: "Cartão não encontrado." });
+  const requestedCents = req.body.amountCents === undefined
+    ? null
+    : Number(req.body.amountCents);
+  if (requestedCents !== null &&
+      (!Number.isInteger(requestedCents) || requestedCents <= 0)) {
+    return res.status(400).json({ error: "Informe um valor de pagamento maior que zero, em centavos inteiros." });
+  }
 
   const result = await db.transaction(async tx => {
     const expenses = await tx.all(`
-      SELECT amount, purchase_date AS date, installments,
+      SELECT id, card_id AS "cardId", amount, purchase_date AS date, installments,
              amount_is_installment AS "amountIsInstallment",
              installment_start_month AS "installmentStartMonth",
              installment_start_number AS "installmentStartNumber"
       FROM expenses
       WHERE family_id = ? AND card_id = ? AND deleted_at IS NULL
     `, [req.user.family_id, card.id]);
-    const paidAmountCents = getMonthExpenseRows(expenses, invoiceMonth)
-      .reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0);
-    if (paidAmountCents <= 0) return { state: "empty" };
-
-    const id = crypto.randomUUID();
+    const rows = getMonthExpenseRows(expenses, invoiceMonth);
+    const existing = await readInvoicePayment(tx, card.id, invoiceMonth);
+    const balance = invoiceBalance(rows, existing ? [existing] : [], card.id, invoiceMonth);
+    if (balance.grossCents <= 0 && !existing) return { state: "empty", balance };
+    if (balance.openCents <= 0) return { state: "alreadyPaid", payment: existing, balance };
+    const amountCents = requestedCents === null ? balance.openCents : requestedCents;
+    if (amountCents > balance.openCents) {
+      return { state: "exceedsOpen", balance };
+    }
     const paidAt = new Date().toISOString();
-    const inserted = await tx.run(`
-      INSERT INTO invoice_payments
-        (id, family_id, card_id, invoice_month, paid_amount_cents, paid_at, paid_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (card_id, invoice_month) DO NOTHING
-    `, [id, req.user.family_id, card.id, invoiceMonth, paidAmountCents, paidAt, req.user.id]);
-    const payment = await tx.get(`
-      SELECT payments.id, payments.card_id AS "cardId",
-             payments.invoice_month AS "invoiceMonth",
-             payments.paid_amount_cents AS "paidAmountCents",
-             payments.paid_at AS "paidAt", payments.paid_by AS "paidBy",
-             users.name AS "paidByName"
-      FROM invoice_payments payments
-      LEFT JOIN users ON users.id = payments.paid_by
-      WHERE payments.card_id = ? AND payments.invoice_month = ?
-    `, [card.id, invoiceMonth]);
-    return { state: inserted.changes ? "created" : "alreadyPaid", payment };
+    if (existing) {
+      await tx.run(`
+        UPDATE invoice_payments
+        SET paid_amount_cents = paid_amount_cents + ?, paid_at = ?, paid_by = ?
+        WHERE id = ?
+      `, [amountCents, paidAt, req.user.id, existing.id]);
+    } else {
+      await tx.run(`
+        INSERT INTO invoice_payments
+          (id, family_id, card_id, invoice_month, paid_amount_cents, paid_at, paid_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `, [crypto.randomUUID(), req.user.family_id, card.id, invoiceMonth,
+          amountCents, paidAt, req.user.id]);
+    }
+    const payment = await readInvoicePayment(tx, card.id, invoiceMonth);
+    return {
+      state: existing ? "complemented" : amountCents < balance.openCents ? "partial" : "created",
+      payment,
+      balance: invoiceBalance(rows, [payment], card.id, invoiceMonth)
+    };
   });
 
   if (result.state === "empty") {
     return res.status(400).json({ error: "Não há compras nesta fatura para registrar como paga." });
   }
   if (result.state === "alreadyPaid") {
-    return res.status(409).json({ error: "Esta fatura já foi registrada como paga.", invoicePayment: result.payment });
+    return res.status(409).json({
+      error: "Esta fatura já está quitada no valor atual. Se lançar algo novo, o saldo pendente aparece para complementar.",
+      invoicePayment: result.payment,
+      balance: result.balance
+    });
   }
-  res.status(201).json({ invoicePayment: result.payment });
+  if (result.state === "exceedsOpen") {
+    return res.status(400).json({
+      error: "O pagamento é maior que o saldo em aberto desta fatura.",
+      balance: result.balance
+    });
+  }
+  res.status(201).json({ invoicePayment: result.payment, balance: result.balance });
+});
+
+// Desfazer pagamento: apaga o registro e o saldo volta a ser o total atual.
+app.delete("/api/cards/:id/invoice-payments", requireAuth, requireAdmin, async (req, res) => {
+  const invoiceMonth = String(req.query.month || req.body?.month || "");
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(invoiceMonth)) {
+    return res.status(400).json({ error: "Informe um mês de fatura válido." });
+  }
+  const result = await db.run(
+    "DELETE FROM invoice_payments WHERE card_id = ? AND family_id = ? AND invoice_month = ?",
+    [req.params.id, req.user.family_id, invoiceMonth]
+  );
+  if (!result.changes) {
+    return res.status(404).json({ error: "Pagamento desta fatura não encontrado." });
+  }
+  res.json({ ok: true });
 });
 
 const runIdempotentRequest = async (req, operation, payload, action) => {
@@ -1215,9 +1300,21 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   if (!description || !Number.isFinite(amount) || amount <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: "Descrição, valor e data são obrigatórios." });
   }
+  if (!isCentAmount(amount)) {
+    return res.status(400).json({ error: "O valor precisa fechar em centavos inteiros (sem fração de centavo)." });
+  }
+  if (splitUserIds && equalSplitHasZeroParticipant(amount, splitUserIds.length)) {
+    return res.status(400).json({ error: "O valor é pequeno demais para dividir entre tantas pessoas sem deixar alguém com R$ 0,00." });
+  }
   if (userId && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
   if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
+  if (splitAmongCardMembers) {
+    const authorized = await getAuthorizedCardUserIds(db, req.user.family_id, cardId);
+    if (equalSplitHasZeroParticipant(amount, authorized.length)) {
+      return res.status(400).json({ error: "O valor é pequeno demais para dividir entre tantas pessoas sem deixar alguém com R$ 0,00." });
+    }
+  }
   const installmentPlan = parseInstallmentPlan(req.body, {
     installments: 1,
     currentInstallment: 1,
@@ -1295,10 +1392,13 @@ const importDescriptionsMatch = (a, b) => {
 };
 const monthIndex = month => Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7));
 const existingInstallmentCents = existing => {
-  const totalCents = Math.round(Number(existing.amount) * 100);
+  const totalCents = toCents(existing.amount);
   if (existing.amount_is_installment) return totalCents;
   const count = Math.max(1, Number(existing.installments) || 1);
-  return Math.round(totalCents / count);
+  // Parcela do mês de referência do plano, com a mesma distribuição de
+  // centavos da fatura (sem concentrar na última).
+  return installmentAmountCents(
+    totalCents, count, Number(existing.installment_start_number || 1));
 };
 // Retorna "exact", "near" (quase-duplicata: centavo final ou ano da data) ou null.
 const matchImportedPurchase = (existing, purchase) => {
@@ -1338,7 +1438,13 @@ app.post("/api/expenses/import", requireAuth, requireAdmin, async (req, res) => 
 
   const purchases = rows.map(row => ({
     description: String(row.description || "").trim(),
-    amount: Number(row.amount),
+    // Crédito/estorno entra como lançamento negativo sem responsável:
+    // fora da soma das compras, abatendo o total do cartão/mês para a
+    // fatura fechar no sistema sem desmarcar compras anuladas.
+    amount: row.kind === "credit" || row.isCredit === true
+      ? -Math.abs(Number(row.amount))
+      : Number(row.amount),
+    isCredit: row.kind === "credit" || row.isCredit === true,
     date: String(row.date || ""),
     installments: Number(row.installments),
     amountIsInstallment: row.amountIsInstallment === true,
@@ -1348,7 +1454,8 @@ app.post("/api/expenses/import", requireAuth, requireAdmin, async (req, res) => 
   if (purchases.some(purchase =>
     !purchase.description ||
     !Number.isFinite(purchase.amount) ||
-    purchase.amount <= 0 ||
+    purchase.amount === 0 ||
+    !isCentAmount(purchase.amount) ||
     !/^\d{4}-\d{2}-\d{2}$/.test(purchase.date) ||
     !Number.isInteger(purchase.installments) ||
     purchase.installments < 1 ||
@@ -1443,8 +1550,11 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   if (splitSelection.error) return res.status(400).json({ error: splitSelection.error });
   const splitUserIds = splitSelection.userIds;
   const amount = req.body.amount === undefined ? expense.amount : Number(req.body.amount);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return res.status(400).json({ error: "Informe um valor maior que zero para a compra." });
+  if (!Number.isFinite(amount) || amount === 0 || !isCentAmount(amount)) {
+    return res.status(400).json({ error: "Informe um valor diferente de zero, fechando em centavos inteiros." });
+  }
+  if (amount < 0 && Number(expense.amount) > 0) {
+    return res.status(400).json({ error: "Compra não vira crédito pela edição. Crédito entra pela importação da fatura." });
   }
   const splitSharesSelection = await parseSplitShares(req.user.family_id, req.body.splitShares, amount);
   if (splitSharesSelection.error) return res.status(400).json({ error: splitSharesSelection.error });
@@ -1541,6 +1651,28 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   if (cardId !== expense.card_id && !await hasCardAccess(req.user, cardId)) {
     return res.status(403).json({ error: "Você não tem acesso a este cartão." });
   }
+  if (splitUserIds && equalSplitHasZeroParticipant(amount, splitUserIds.length)) {
+    return res.status(400).json({ error: "O valor é pequeno demais para dividir entre tantas pessoas sem deixar alguém com R$ 0,00." });
+  }
+  // Apagar uma divisão existente exige confirmação explícita mostrando os
+  // valores afetados; sem ela, nada muda — e o total da fatura nunca muda
+  // ao trocar responsável, só a redistribuição entre pessoas.
+  const removesSplit = currentlyShared && !shouldBeShared;
+  if (removesSplit && req.body.confirmSplitRemoval !== true) {
+    return res.status(409).json({
+      error: "Esta compra está dividida. Confirme para apagar a divisão e deixar um único responsável; o valor da parcela e o total da fatura não mudam.",
+      requiresSplitRemovalConfirmation: true,
+      shares: currentShares
+    });
+  }
+  const rescaledShares = shouldBeShared && !splitShares && !splitUserIds &&
+      !splitAmongCardMembers && currentlyShared
+    ? rescaleShares(currentShares, amount)
+    : null;
+  if (shouldBeShared && !splitShares && !splitUserIds && !splitAmongCardMembers &&
+      currentlyShared && !rescaledShares) {
+    return res.status(400).json({ error: "Com este valor, algum participante da divisão ficaria com R$ 0,00. Ajuste os valores da divisão." });
+  }
   await db.transaction(async tx => {
     await tx.run(`
       UPDATE expenses
@@ -1562,30 +1694,10 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
         const shareUserIds = splitUserIds ||
           await getAuthorizedCardUserIds(tx, req.user.family_id, cardId);
         await saveExpenseShares(tx, expense.id, amount, shareUserIds);
-      } else if (currentShares.every(share =>
-        Math.abs(Math.round(Number(share.amount) * 100) -
-          Math.round(Number(expense.amount) * 100) / currentShares.length) <= 1)) {
-        // Divisão igual continua igual quando só o valor muda; a proporção
-        // só é preservada em divisão com valores livres.
-        await saveExpenseShares(tx, expense.id, amount,
-          currentShares.map(share => share.userId));
       } else {
-        const totalCents = Math.round(Number(amount) * 100);
-        const currentCents = currentShares.map(share => Math.round(Number(share.amount) * 100));
-        const currentTotal = currentCents.reduce((sum, cents) => sum + cents, 0);
-        const exact = currentCents.map(cents => currentTotal > 0 ? totalCents * cents / currentTotal : 0);
-        const scaled = exact.map(value => Math.floor(value));
-        let remainder = totalCents - scaled.reduce((sum, cents) => sum + cents, 0);
-        const byLargestRemainder = exact
-          .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
-          .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
-        for (const { index } of byLargestRemainder) {
-          if (remainder <= 0) break;
-          scaled[index] += 1;
-          remainder -= 1;
-        }
-        await saveExpenseShares(tx, expense.id, amount, null,
-          currentShares.map((share, index) => ({ userId: share.userId, amount: scaled[index] / 100 })));
+        // Sem pedido novo de divisão, a proporção original é preservada
+        // em centavos — divisão livre quase igual não vira divisão igual.
+        await saveExpenseShares(tx, expense.id, amount, null, rescaledShares);
       }
     } else if (currentlyShared) {
       await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expense.id]);
@@ -1616,13 +1728,33 @@ app.post("/api/expenses/bulk-assign-to-me", requireAuth, async (req, res) => {
         }
       }
     }
+    const sharedIds = [];
+    for (const id of ids) {
+      const shared = await tx.get("SELECT expense_id FROM expense_shares WHERE expense_id = ? LIMIT 1", [id]);
+      if (shared) sharedIds.push(id);
+    }
+    if (sharedIds.length && req.body.confirmSplitRemoval !== true) {
+      return {
+        error: "Algumas compras selecionadas estão divididas. Confirme para apagar as divisões e marcar tudo como seu; os valores das parcelas e o total da fatura não mudam.",
+        status: 409,
+        requiresSplitRemovalConfirmation: true,
+        sharedIds
+      };
+    }
     for (const id of ids) {
       await tx.run("UPDATE expenses SET user_id = ? WHERE id = ? AND family_id = ?", [req.user.id, id, req.user.family_id]);
       await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [id]);
     }
     return { assigned: ids.length };
   });
-  if (result.error) return res.status(result.status).json({ error: result.error });
+  if (result.error) {
+    return res.status(result.status).json({
+      error: result.error,
+      ...(result.requiresSplitRemovalConfirmation
+        ? { requiresSplitRemovalConfirmation: true, sharedIds: result.sharedIds }
+        : {})
+    });
+  }
   res.json(result);
 });
 

@@ -181,7 +181,7 @@ test("administrator can register a card invoice payment without changing future 
   const response = await fetch(paymentUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie },
-    body: JSON.stringify({ month: invoiceMonth })
+    body: JSON.stringify({ month: invoiceMonth, confirmFutureMonth: true })
   });
   assert.equal(response.status, 201);
   const { invoicePayment } = await response.json();
@@ -194,7 +194,7 @@ test("administrator can register a card invoice payment without changing future 
   const duplicate = await fetch(paymentUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie },
-    body: JSON.stringify({ month: invoiceMonth })
+    body: JSON.stringify({ month: invoiceMonth, confirmFutureMonth: true })
   });
   assert.equal(duplicate.status, 409);
 
@@ -479,7 +479,7 @@ test("purchase can be split among users authorized for its card", async () => {
   const assignToMember = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json", Cookie: memberCookie },
-    body: JSON.stringify({ userId: "user-ana" })
+    body: JSON.stringify({ userId: "user-ana", confirmSplitRemoval: true })
   });
   assert.equal(assignToMember.status, 200);
   const assignedExpense = await assignToMember.json();
@@ -851,14 +851,16 @@ test("admin can split a purchase among chosen participants without card access",
       body: JSON.stringify({ amount: 20 })
     });
     assert.equal(amountOnly.status, 200);
+    // Editar só o valor preserva a proporção original (5,01/5,00), sem
+    // transformar a divisão em igual por proximidade.
     assert.deepEqual((await amountOnly.json()).shares.map(share => [share.userId, share.amount]),
-      [["user-ana", 10], ["user-voce", 10]]);
+      [["user-ana", 10.01], ["user-voce", 9.99]]);
 
     // Voltar para uma pessoa só remove a divisão.
     const single = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Cookie: cookie },
-      body: JSON.stringify({ userId: "user-carlos" })
+      body: JSON.stringify({ userId: "user-carlos", confirmSplitRemoval: true })
     });
     assert.equal(single.status, 200);
     const singleBody = await single.json();
@@ -2033,4 +2035,149 @@ test("idempotent replay is sanitized by current permission and expires", async (
   assert.equal(replayAfterExpiry.status, 201);
   assert.equal(replayAfterExpiry.headers.get("Idempotency-Replayed"), "false");
   assert.notEqual((await replayAfterExpiry.json()).id, expense.id);
+});
+
+test("calculation packages: credits close the invoice and owner changes never change totals", async () => {
+  const cardResponse = await fetch(`${baseUrl}/api/cards`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ name: "Cartão cálculos", digits: "4242", limitAmount: 20000, closingDay: 9, dueDay: 16 })
+  });
+  assert.equal(cardResponse.status, 201);
+  const card = await cardResponse.json();
+  const month = "2020-01";
+  const monthTotal = async () => {
+    const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } })
+      .then(response => response.json());
+    return getMonthExpenseRows(
+      session.expenses.filter(expense => expense.cardId === card.id), month)
+      .reduce((sum, row) => sum + Math.round(row.installment.amount * 100), 0);
+  };
+  try {
+    // Fração de centavo é rejeitada na criação e na importação.
+    const fractional = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({ description: "Fração", amount: 10.005, date: "2020-01-10", cardId: card.id })
+    });
+    assert.equal(fractional.status, 400);
+    // Divisão igual pequena demais não grava participante zerado.
+    const tinySplit = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        description: "Centavo dividido", amount: 0.01, date: "2020-01-10",
+        cardId: card.id, splitUserIds: ["user-ana", "user-voce"]
+      })
+    });
+    assert.equal(tinySplit.status, 400);
+
+    // Fatura tipo Magalu: débitos 10.792,90 − créditos 4.935,87 + encargos
+    // 198,23 = 6.055,26, fechando no sistema sem desmarcar anuladas.
+    const imported = await fetch(`${baseUrl}/api/expenses/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        cardId: card.id,
+        expenses: [
+          { description: "EC WENDEL anulada", amount: 2925.50, date: "2019-11-18", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "INFPAY anulada", amount: 2010.37, date: "2019-11-20", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "parc ECWENDEL", amount: 856.42, date: "2019-12-08", installments: 4, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "Outras compras", amount: 5000.61, date: "2019-12-20", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "Credito ECWENDEL", amount: 2925.50, kind: "credit", date: "2019-12-08", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "Credito INFPAY", amount: 2010.37, kind: "credit", date: "2019-12-09", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month },
+          { description: "ENCARGOS DA FATURA", amount: 198.23, date: "2020-01-01", installments: 1, amountIsInstallment: true, installmentNumber: 1, installmentStartMonth: month }
+        ]
+      })
+    });
+    assert.equal(imported.status, 201);
+    assert.equal((await imported.json()).imported, 7);
+    assert.equal(await monthTotal(), 605526);
+
+    // Regra do Wendel: atribuir, dividir (igual e valores livres) e
+    // reivindicar nunca alteram parcela nem total da fatura.
+    const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } })
+      .then(response => response.json());
+    const parcel = session.expenses.find(expense =>
+      expense.cardId === card.id && expense.description === "parc ECWENDEL");
+    const patch = async body => fetch(`${baseUrl}/api/expenses/${parcel.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify(body)
+    });
+    assert.equal((await patch({ userId: "user-ana" })).status, 200);
+    assert.equal(await monthTotal(), 605526);
+    assert.equal((await patch({ splitUserIds: ["user-ana", "user-voce"] })).status, 200);
+    assert.equal(await monthTotal(), 605526);
+    assert.equal((await patch({
+      splitShares: [
+        { userId: "user-ana", amount: 500 },
+        { userId: "user-voce", amount: 356.42 }
+      ]
+    })).status, 200);
+    assert.equal(await monthTotal(), 605526);
+    // Apagar a divisão sem confirmação é recusado e nada muda.
+    const unconfirmed = await patch({ userId: "user-voce" });
+    assert.equal(unconfirmed.status, 409);
+    assert.equal((await unconfirmed.json()).requiresSplitRemovalConfirmation, true);
+    assert.equal(await monthTotal(), 605526);
+    assert.equal((await patch({ userId: "user-voce", confirmSplitRemoval: true })).status, 200);
+    assert.equal(await monthTotal(), 605526);
+    // Lote sobre compra dividida também exige confirmação.
+    assert.equal((await patch({ splitUserIds: ["user-ana", "user-voce"] })).status, 200);
+    const bulkUnconfirmed = await fetch(`${baseUrl}/api/expenses/bulk-assign-to-me`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ ids: [parcel.id] })
+    });
+    assert.equal(bulkUnconfirmed.status, 409);
+    const bulkConfirmed = await fetch(`${baseUrl}/api/expenses/bulk-assign-to-me`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ ids: [parcel.id], confirmSplitRemoval: true })
+    });
+    assert.equal(bulkConfirmed.status, 200);
+    assert.equal(await monthTotal(), 605526);
+
+    // Pagamento parcial, complementar, saldo pendente e desfazer.
+    const paymentUrl = `${baseUrl}/api/cards/${card.id}/invoice-payments`;
+    const pay = async body => fetch(paymentUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify(body)
+    });
+    const partial = await pay({ month, amountCents: 100000 });
+    assert.equal(partial.status, 201);
+    assert.equal((await partial.json()).balance.openCents, 505526);
+    const complement = await pay({ month });
+    assert.equal(complement.status, 201);
+    assert.equal((await complement.json()).balance.openCents, 0);
+    // Lançar depois de pagar mostra o saldo pendente para complementar.
+    const extra = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": randomUUID() },
+      body: JSON.stringify({
+        description: "Lançamento tardio", amount: 70, date: "2020-01-15",
+        cardId: card.id, installments: 1, currentInstallment: 1,
+        installmentReferenceMonth: month
+      })
+    });
+    assert.equal(extra.status, 201);
+    const pending = await pay({ month });
+    assert.equal(pending.status, 201);
+    assert.equal((await pending.json()).balance.openCents, 0);
+    const undo = await fetch(`${paymentUrl}?month=${month}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: "{}"
+    });
+    assert.equal(undo.status, 200);
+    const afterUndo = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } })
+      .then(response => response.json());
+    assert.ok(!afterUndo.invoicePayments.some(payment => payment.cardId === card.id));
+  } finally {
+    await db.run("DELETE FROM invoice_payments WHERE card_id = ?", [card.id]);
+    await db.run("DELETE FROM expenses WHERE card_id = ?", [card.id]);
+    await db.run("DELETE FROM cards WHERE id = ?", [card.id]);
+  }
 });

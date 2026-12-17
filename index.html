@@ -27,6 +27,8 @@
     .expense-context { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 14px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--muted); font-size:12px; line-height:1.5; }
     .expense-context button { flex:none; }
     .monthly-report { margin-top:16px; }
+    .report-scope { color:var(--muted); font-size:12px; line-height:1.5; margin:0 0 12px; }
+    .invoice-payment-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; }
     .report-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; }
     .report-grid h4 { margin:0 0 8px; font-size:13px; }
     .report-table { width:100%; border-collapse:collapse; font-size:12px; }
@@ -52,6 +54,14 @@
     .expense-subnav { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
     .expense-subnav button.active { background:#f1effa; border-color:#ded9f3; color:#5d49bd; }
     .expense-subpage { display:none; }
+    .expense-hamburger { position:relative; margin-left:auto; font-size:18px; line-height:1; }
+    .expense-hamburger .filter-badge { position:absolute; top:-7px; right:-7px; min-width:20px; height:20px; padding:0 5px; border-radius:999px; background:#ee7c55; color:#fff; font-size:11px; font-weight:800; display:grid; place-items:center; }
+    .expense-menu-panel { margin:0 0 14px; padding:16px; border:1px solid var(--line); border-radius:14px; background:#fff; }
+    .expense-menu-panel[hidden] { display:none; }
+    .expense-menu-panel .expense-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .expense-menu-actions { display:grid; gap:10px; margin-top:14px; }
+    .expense-menu-actions label { display:grid; gap:6px; color:var(--muted); font-size:11px; font-weight:700; }
+    .expense-menu-actions select { width:100%; padding:9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); font:inherit; }
     .expense-subpage.active { display:block; }
     .card-actions { display:flex; gap:8px; }
     .card-actions button { border:0; border-radius:6px; padding:5px 8px; background:rgba(255,255,255,.16); color:#fff; font-size:11px; cursor:pointer; }
@@ -205,9 +215,10 @@
         </div>
         <article class="panel monthly-report">
           <div class="panel-head"><div><p class="eyebrow">FATURA SELECIONADA</p><h3>Resumo mensal</h3></div><button type="button" class="secondary" id="download-monthly-report">Baixar CSV</button></div>
+          <p id="report-scope" class="report-scope"></p>
           <div class="report-grid">
-            <section><h4 id="report-owners-title">Por pessoa</h4><table class="report-table"><thead><tr><th>Pessoa</th><th>Compras</th><th>Total</th></tr></thead><tbody id="monthly-report-owners"></tbody></table></section>
-            <section><h4 id="report-cards-title">Por cartão</h4><table class="report-table"><thead><tr><th>Cartão</th><th>Compras</th><th>Total</th></tr></thead><tbody id="monthly-report-cards"></tbody></table></section>
+            <section><h4 id="report-owners-title">Por pessoa</h4><table class="report-table"><thead><tr><th>Pessoa</th><th>Participações</th><th>Total</th></tr></thead><tbody id="monthly-report-owners"></tbody></table></section>
+            <section><h4 id="report-cards-title">Por cartão</h4><table class="report-table"><thead><tr><th>Cartão</th><th>Compras</th><th>Total bruto</th></tr></thead><tbody id="monthly-report-cards"></tbody></table></section>
           </div>
         </article>
       </section>
@@ -216,7 +227,19 @@
         <div class="expense-subnav" aria-label="Páginas de compras">
           <button type="button" class="secondary active" data-expense-subpage="selection" aria-pressed="true">Seleção de compras</button>
           <button type="button" class="secondary" data-expense-subpage="mine" aria-pressed="false">Minhas compras</button>
-          <button type="button" class="secondary" data-expense-subpage="trash" aria-pressed="false">Lixeira</button>
+          <button type="button" class="secondary expense-hamburger" id="expense-hamburger" aria-label="Abrir menu de filtros, lixeira e impressão" aria-expanded="false" aria-controls="expense-menu-panel">☰<span class="filter-badge" id="expense-filter-badge" hidden>0</span></button>
+        </div>
+        <div id="expense-menu-panel" class="expense-menu-panel" hidden>
+          <p class="eyebrow">FILTROS</p>
+          <div id="expense-menu-filters"></div>
+          <div class="expense-menu-actions">
+            <button type="button" class="secondary" data-expense-subpage="trash" aria-pressed="false">🗑 Lixeira</button>
+            <div id="member-print-controls" hidden>
+              <label>Membro para imprimir<select id="member-print-user"></select></label>
+              <button type="button" class="secondary" id="print-member-expenses" style="margin-top:10px;width:100%">Imprimir valores do membro</button>
+              <p class="field-hint">Usa o cartão e o mês selecionados no topo. Gera o JPEG com as compras e o total do membro, igual ao que ele vê.</p>
+            </div>
+          </div>
         </div>
         <div class="expense-context"><span id="expense-context-label" aria-live="polite"></span><button type="button" class="secondary" id="clear-all-expense-context" hidden>Limpar filtros</button></div>
         <div id="expense-selection" class="expense-subpage active">
