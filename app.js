@@ -3,6 +3,7 @@ import { filterExpenseRows } from "./expense-filters.js";
 import {
   buildMonthlyReport,
   getDashboardRows,
+  invoiceBalance,
   getMonthExpenseRows,
   summarizeCards,
   summarizeOwners
@@ -40,6 +41,11 @@ let importedInvoiceTotalOverride = null;
 let importedDestination = null;
 let importedChargesChecked = true;
 let importingExpenses = false;
+// Filtros e lixeira vivem no menu hambúrguer da tela de Compras.
+$("#expense-menu-filters").append(document.querySelector(".expense-filters"));
+let lastReportRows = [];
+let lastReportContextUserId = null;
+let lastReportScopeLabel = "";
 
 const colorOptions = [
   ["#7059d8", "Roxo"],
@@ -334,6 +340,13 @@ function renderOptions() {
     '<option value="__all__">Todos os responsáveis</option><option value="">Sem responsável</option>' +
     users.map(user => `<option value="${escapeHTML(user.id)}">${escapeHTML(user.name)}</option>`).join("");
   $("#expense-owner-filter-control").hidden = activeUser?.role !== "admin";
+  $("#member-print-controls").hidden = activeUser?.role !== "admin";
+  const previousPrintUser = $("#member-print-user").value;
+  $("#member-print-user").innerHTML = users.map(user =>
+    `<option value="${escapeHTML(user.id)}">${escapeHTML(user.name)}</option>`).join("");
+  if (users.some(user => user.id === previousPrintUser)) {
+    $("#member-print-user").value = previousPrintUser;
+  }
   $("#budget-category").innerHTML = `<option value="">Todas</option>` + categories.map(category =>
     `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
   ).join("");
@@ -364,7 +377,7 @@ function renderSplitParticipants(selectedIds = [], amountsByUserId = {}) {
       <input type="checkbox" name="splitUser" value="${escapeHTML(member.id)}" ${selected.has(member.id) ? "checked" : ""} />
       <span>${escapeHTML(member.name)}${member.id === activeUser?.id ? " (você)" : ""}</span>
       <input class="split-amount" name="splitAmount" data-user-id="${escapeHTML(member.id)}"
-        type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00"
+        type="number" step="0.01" inputmode="decimal" placeholder="0,00"
         aria-label="Valor de ${escapeHTML(member.name)} na divisão"
         value="${amountsByUserId[member.id] ?? ""}" ${selected.has(member.id) ? "" : "disabled"} />
     </label>`).join("");
@@ -378,7 +391,7 @@ function fillEqualSplitAmounts() {
   const participantIds = selectedSplitUserIds();
   const amount = Number($('#expense-form [name="amount"]').value);
   $("#expense-form").dataset.splitCustomized = "false";
-  if (participantIds.length < 2 || !Number.isFinite(amount) || amount <= 0) return;
+  if (participantIds.length < 2 || !Number.isFinite(amount) || amount === 0) return;
   for (const share of splitAmountEqually(amount, participantIds)) {
     const input = document.querySelector(
       `#expense-split-participants input[name="splitAmount"][data-user-id="${CSS.escape(share.userId)}"]`
@@ -417,7 +430,7 @@ function updateExpenseSplitPanel() {
     return;
   }
   const amount = Number($('#expense-form [name="amount"]').value);
-  if (!Number.isFinite(amount) || amount <= 0) {
+  if (!Number.isFinite(amount) || amount === 0) {
     preview.textContent = `Divisão entre ${participantIds.length} pessoas. Informe o valor da compra para conferir a soma das partes.`;
     monthlyPreview.hidden = true;
     return;
@@ -491,7 +504,7 @@ function renderExpenseList(elementId, rows, hasActiveFilters = false, emptyMessa
     const user = getUser(expense.userId);
     const card = cards.find(item => item.id === expense.cardId) ||
       { name: expense.cardName || "Cartão da família", digits: "••••" };
-    const status = expense.status === "paid" ? "Paga" : expense.status === "closed" ? "Fechada" : "Planejada";
+    const status = expense.status === "paid" ? "Marcada paga (não abate o saldo)" : expense.status === "closed" ? "Fechada" : "Planejada";
     const isAdmin = activeUser?.role === "admin";
     const shares = expense.shares || [];
     const isShared = shares.length > 0;
@@ -594,6 +607,16 @@ function renderExpenseContext(filters) {
   if (activeFilters.length) details.push(`Filtros da seleção: ${activeFilters.join(", ")}`);
   $("#expense-context-label").textContent = details.join(" · ");
 
+  const activeFilterCount = [filters.name, filters.minimumAmount, filters.maximumAmount,
+    filters.fromDate, filters.toDate].filter(Boolean).length +
+    (expenseOwnerFilterId !== null ? 1 : 0);
+  const badge = $("#expense-filter-badge");
+  badge.hidden = activeFilterCount === 0;
+  badge.textContent = activeFilterCount;
+  $("#expense-hamburger").setAttribute("aria-label",
+    activeFilterCount
+      ? `Abrir menu de filtros (${activeFilterCount} ativo${activeFilterCount > 1 ? "s" : ""}), lixeira e impressão`
+      : "Abrir menu de filtros, lixeira e impressão");
   const currentMonth = new Date().toISOString().slice(0, 7);
   const hasActiveFilters = billMonth !== currentMonth ||
     dashboardCardId !== "all" ||
@@ -636,7 +659,7 @@ function fitCanvasText(context, value, maxWidth) {
   return `${text}…`;
 }
 
-async function buildMyExpensesJpeg(rows) {
+async function buildMyExpensesJpeg(rows, member = activeUser) {
   const width = 1200;
   const padding = 64;
   const rowHeight = 100;
@@ -650,13 +673,14 @@ async function buildMyExpensesJpeg(rows) {
   context.fillRect(0, 0, canvas.width, canvas.height);
   context.fillStyle = "#2c2a35";
   context.font = "700 40px Arial, sans-serif";
-  context.fillText("Minhas compras", padding, 76);
+  context.fillText(member?.id === activeUser?.id ? "Minhas compras" : `Compras de ${member?.name || "membro"}`, padding, 76);
   context.fillStyle = "#686575";
   context.font = "22px Arial, sans-serif";
-  context.fillText(`${activeUser?.name || "Usuário"} · Fatura ${billMonth}`, padding, 116);
+  const cardLabel = dashboardCardId === "all" ? "Todos os cartões" : getCard(dashboardCardId).name;
+  context.fillText(`${member?.name || "Usuário"} · ${cardLabel} · Fatura ${billMonth}`, padding, 116);
 
   const totalCents = rows.reduce(
-    (sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100),
+    (sum, row) => sum + Math.round(getUserExpenseAmount(row, member?.id) * 100),
     0
   );
   context.fillStyle = "#ffffff";
@@ -688,7 +712,7 @@ async function buildMyExpensesJpeg(rows) {
     context.fillStyle = "#2c2a35";
     context.font = "700 22px Arial, sans-serif";
     context.textAlign = "right";
-    context.fillText(money(getUserExpenseAmount(row, activeUser?.id)), width - padding - 22, top + 52);
+    context.fillText(money(getUserExpenseAmount(row, member?.id)), width - padding - 22, top + 52);
     context.textAlign = "left";
   });
 
@@ -705,19 +729,63 @@ async function markInvoicePaid(button) {
   const cardId = button.dataset.markInvoicePaid;
   const invoiceMonth = button.dataset.invoiceMonth;
   const card = getCard(cardId);
-  const amountCents = getMonthExpenseRows(expenses, invoiceMonth)
-    .filter(row => row.expense.cardId === cardId)
-    .reduce((sum, row) => sum + Math.round(Number(row.installment.amount) * 100), 0);
-  if (amountCents <= 0) return;
-  if (!confirm(`Registrar a fatura ${card.name} de ${invoiceMonth} como paga no valor de ${money(amountCents / 100)}?`)) return;
+  const rows = getMonthExpenseRows(expenses, invoiceMonth);
+  const balance = invoiceBalance(rows, invoicePayments, cardId, invoiceMonth);
+  if (balance.openCents <= 0) return;
+  const typed = prompt(
+    `Registrar pagamento da fatura ${card.name} de ${invoiceMonth}.\n` +
+    `Total atual: ${money(balance.gross)} · já pago: ${money(balance.paid)} · saldo em aberto: ${money(balance.open)}.\n` +
+    "Valor do pagamento (pode ser parcial):",
+    balance.open.toFixed(2).replace(".", ",")
+  );
+  if (typed === null) return;
+  const amount = parseAmount(typed);
+  const amountCents = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || amountCents <= 0 || amountCents > balance.openCents) {
+    alert(`Informe um valor entre R$ 0,01 e o saldo em aberto de ${money(balance.open)}.`);
+    return;
+  }
+  const currentMonth = new Date().toLocaleDateString("en-CA", {
+    timeZone: "America/Sao_Paulo"
+  }).slice(0, 7);
+  const confirmFutureMonth = invoiceMonth > currentMonth
+    ? confirm(`A fatura de ${invoiceMonth} é de um mês futuro. Registrar o pagamento mesmo assim?`)
+    : false;
+  if (invoiceMonth > currentMonth && !confirmFutureMonth) return;
 
   button.disabled = true;
   try {
     await api(`/api/cards/${encodeURIComponent(cardId)}/invoice-payments`, {
       method: "POST",
-      body: JSON.stringify({ month: invoiceMonth })
+      body: JSON.stringify({ month: invoiceMonth, amountCents, confirmFutureMonth })
     });
     await refreshSession();
+    showToast(amountCents < balance.openCents
+      ? "Pagamento parcial registrado. O saldo pendente continua em aberto."
+      : "Fatura registrada como paga.");
+  } catch (error) {
+    alert(error.message);
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
+async function undoInvoicePayment(button) {
+  const cardId = button.dataset.undoInvoicePayment;
+  const invoiceMonth = button.dataset.invoiceMonth;
+  const card = getCard(cardId);
+  const payment = getInvoicePayment(cardId, invoiceMonth);
+  if (!confirm(
+    `Desfazer o pagamento registrado da fatura ${card.name} de ${invoiceMonth} ` +
+    `(${money(Number(payment?.paidAmountCents || 0) / 100)})? O saldo volta a ficar em aberto.`
+  )) return;
+  button.disabled = true;
+  try {
+    await api(`/api/cards/${encodeURIComponent(cardId)}/invoice-payments?month=${encodeURIComponent(invoiceMonth)}`, {
+      method: "DELETE",
+      body: "{}"
+    });
+    await refreshSession();
+    showToast("Pagamento desfeito. O saldo voltou a ficar em aberto.");
   } catch (error) {
     alert(error.message);
     if (button.isConnected) button.disabled = false;
@@ -746,8 +814,8 @@ function renderDashboard() {
   // Membro só enxerga os próprios valores: totais, resumo e CSV usam apenas
   // as linhas dele (próprias + parte dele nas divididas), nunca as sem
   // responsável nem as de outros membros.
-  const ownRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
-  const ownMonthRows = monthRows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+  const ownRows = rows.filter(row => getUserExpenseAmount(row, activeUser?.id) !== 0);
+  const ownMonthRows = monthRows.filter(row => getUserExpenseAmount(row, activeUser?.id) !== 0);
   const reportRows = isAdmin ? rows : ownRows;
   const effectiveOwnerFilterId = isAdmin ? expenseOwnerFilterId : null;
   const effectiveRecordsMode = isAdmin && expenseRecordsMode;
@@ -776,10 +844,14 @@ function renderDashboard() {
   );
   const myExpenseRows = ownRows;
   renderExpenseContext(filters);
+  const scopedCardIds = [...new Set(rows.map(row => row.expense.cardId))];
+  const scopedBalances = scopedCardIds.map(cardId =>
+    invoiceBalance(monthRows, invoicePayments, cardId, billMonth));
   const totalCents = isAdmin
-    ? rows.reduce((sum, row) =>
-      sum + (getInvoicePayment(row.expense.cardId, billMonth) ? 0 : Math.round(row.installment.amount * 100)), 0)
-    : ownRows.reduce((sum, row) => sum + Math.round(getUserExpenseAmount(row, activeUser?.id) * 100), 0);
+    ? scopedBalances.reduce((sum, balance) => sum + balance.openCents, 0)
+    : ownRows.reduce((sum, row) => sum + Math.round(getUserExpenseAmount(row, member?.id) * 100), 0);
+  const grossCents = scopedBalances.reduce((sum, balance) => sum + balance.grossCents, 0);
+  const paidCents = scopedBalances.reduce((sum, balance) => sum + balance.paidCents, 0);
   const selectedCard = dashboardCardId === "all" ? null : getCard(dashboardCardId);
   $("#total-spend").previousElementSibling.textContent = isAdmin
     ? selectedCard ? `Saldo em aberto — ${selectedCard.name}` : "Saldo em aberto nesta fatura"
@@ -796,7 +868,7 @@ function renderDashboard() {
   $("#report-owners-title").textContent = isAdmin ? "Por pessoa" : "Você";
   $("#report-cards-title").textContent = isAdmin ? "Por cartão" : "Quanto você deve por cartão";
   $("#total-spend").nextElementSibling.textContent = isAdmin
-    ? "Inclui parcelas deste mês"
+    ? `Total atual ${money(grossCents / 100)} · pago ${money(paidCents / 100)} · em aberto ${money(totalCents / 100)}`
     : "Somando suas compras e sua parte nas divididas";
   // Chamada para o membro: cartão não liberado ou compras aguardando dono.
   const callout = $("#member-callout");
@@ -825,11 +897,11 @@ function renderDashboard() {
   selectionHelp.hidden = isAdmin;
   selectionHelp.textContent = "Marque as compras que são suas e toque em “Marcar como minhas”. Elas passam a entrar no seu total do mês.";
   const chartTotals = isAdmin ? summarizeOwners(rows, users) : [];
-  const max = Math.max(...chartTotals.map(row => row.total), 1);
+  const max = Math.max(...chartTotals.map(row => Math.abs(row.total)), 1);
   $("#user-chart").innerHTML = chartTotals.length ? chartTotals.map(row => `
     <button type="button" class="bar-row chart-link" data-expense-user="${escapeHTML(row.user.id)}" aria-label="Ver compras de ${escapeHTML(row.user.name)}">
       <span>${escapeHTML(row.user.name)}</span>
-      <div class="bar"><div style="width:${row.total / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div>
+      <div class="bar"><div style="width:${Math.abs(row.total) / max * 100}%;background:${escapeHTML(row.user.color)}"></div></div>
       <span class="bar-value">${money(row.total)}</span>
     </button>`).join("") : '<div class="empty">Adicione membros para acompanhar os gastos.</div>';
   $("#user-chart").querySelectorAll("[data-expense-user]").forEach(button => button.addEventListener("click", () => {
@@ -839,26 +911,36 @@ function renderDashboard() {
     });
   }));
   const cardTotals = summarizeCards(isAdmin ? monthRows : ownMonthRows, cards);
-  const amountDue = row => isAdmin && getInvoicePayment(row.card.id, billMonth) ? 0 : row.total;
-  const cardMax = Math.max(...cardTotals.map(amountDue), 1);
+  const balanceFor = row => isAdmin
+    ? invoiceBalance(monthRows, invoicePayments, row.card.id, billMonth)
+    : { gross: row.total, paid: 0, open: row.total, openCents: Math.round(row.total * 100) };
+  const amountDue = row => balanceFor(row).open;
+  const cardMax = Math.max(...cardTotals.map(row => Math.abs(amountDue(row))), 1);
   $("#card-chart").innerHTML = cardTotals.length ? cardTotals.map(row => {
     const payment = getInvoicePayment(row.card.id, billMonth);
+    const balance = balanceFor(row);
     const due = amountDue(row);
     return `
     <div class="invoice-card-row">
       <button type="button" class="bar-row card-bar-row chart-link" data-expense-card="${escapeHTML(row.card.id)}" aria-label="${isAdmin ? `Ver registros da fatura do cartão ${escapeHTML(row.card.name)}` : `Ver compras sem responsável do cartão ${escapeHTML(row.card.name)}`}">
         <span>${escapeHTML(row.card.name)}</span>
-        <div class="bar"><div style="width:${due / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
+        <div class="bar"><div style="width:${Math.abs(due) / cardMax * 100}%;background:${dashboardCardId === "all" || dashboardCardId === row.card.id ? "#7059d8" : "#d9d6cf"}"></div></div>
         <span class="bar-value">${money(due)}</span>
       </button>
-      ${payment
-        ? `<div class="invoice-paid-status" data-invoice-paid-status="${escapeHTML(row.card.id)}">
-            <strong>Fatura paga</strong>
-            <small>${money(Number(payment.paidAmountCents) / 100)} · ${new Date(payment.paidAt).toLocaleDateString("pt-BR")}</small>
-          </div>`
-        : activeUser?.role === "admin" && row.total > 0
-          ? `<button type="button" class="secondary invoice-paid-action" data-mark-invoice-paid="${escapeHTML(row.card.id)}" data-invoice-month="${escapeHTML(billMonth)}" aria-label="Registrar como paga a fatura de ${escapeHTML(row.card.name)}">Fatura paga</button>`
-          : ""}
+      ${isAdmin ? `<div class="invoice-paid-status" data-invoice-paid-status="${escapeHTML(row.card.id)}">
+            <strong>${payment
+              ? balance.openCents > 0 ? "Saldo pendente" : balance.openCents < 0 ? "Pago a maior" : "Fatura paga"
+              : "Em aberto"}</strong>
+            <small>Total ${money(balance.gross)} · pago ${money(balance.paid)} · em aberto ${money(balance.open)}${payment ? ` · ${new Date(payment.paidAt).toLocaleDateString("pt-BR")}` : ""}</small>
+            <span class="invoice-payment-actions">
+              ${balance.openCents > 0
+                ? `<button type="button" class="secondary invoice-paid-action" data-mark-invoice-paid="${escapeHTML(row.card.id)}" data-invoice-month="${escapeHTML(billMonth)}">${payment ? "Complementar pagamento" : "Registrar pagamento"}</button>`
+                : ""}
+              ${payment
+                ? `<button type="button" class="text-action" data-undo-invoice-payment="${escapeHTML(row.card.id)}" data-invoice-month="${escapeHTML(billMonth)}">Desfazer pagamento</button>`
+                : ""}
+            </span>
+          </div>` : ""}
     </div>`;
   }).join("") : '<div class="empty">Nenhum cartão cadastrado.</div>';
   $("#card-chart").querySelectorAll("[data-expense-card]").forEach(button => button.addEventListener("click", () => {
@@ -866,6 +948,9 @@ function renderDashboard() {
   }));
   $("#card-chart").querySelectorAll("[data-mark-invoice-paid]").forEach(button =>
     button.addEventListener("click", () => markInvoicePaid(button))
+  );
+  $("#card-chart").querySelectorAll("[data-undo-invoice-payment]").forEach(button =>
+    button.addEventListener("click", () => undoInvoicePayment(button))
   );
   const selectedOwner = effectiveOwnerFilterId === null
     ? null
@@ -879,14 +964,28 @@ function renderDashboard() {
       : isAdmin ? "Compras e parcelas" : "Compras sem responsável";
   $("#clear-expense-owner-filter").hidden = !selectedOwner && !effectiveRecordsMode;
   $("#clear-expense-owner-filter").textContent = selectedOwner ? "Limpar filtro" : "Voltar à seleção";
-  const monthlyReport = buildMonthlyReport(reportRows, users, cards);
+  const reportContextUserId = isAdmin ? effectiveOwnerFilterId : activeUser?.id;
+  const scopedReportRows = isAdmin ? visibleExpenseRows : ownRows;
+  lastReportRows = scopedReportRows;
+  lastReportContextUserId = reportContextUserId;
+  lastReportScopeLabel = $("#expense-context-label").textContent;
+  const reportScope = $("#report-scope");
+  if (reportScope) {
+    reportScope.textContent =
+      `Escopo: ${lastReportScopeLabel}. Por pessoa e por cartão são visões alternativas do mesmo total — não some as duas.`;
+  }
+  const monthlyReport = buildMonthlyReport(scopedReportRows, users, cards, {
+    contextUserId: reportContextUserId,
+    payments: invoicePayments,
+    month: billMonth
+  });
   $("#monthly-report-owners").innerHTML = monthlyReport.owners.length
     ? monthlyReport.owners.map(row => `<tr><td>${escapeHTML(row.user.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
     : `<tr><td colspan="3" class="empty">${isAdmin ? "Nenhuma compra nesta fatura." : "Você ainda não tem compras nesta fatura. Marque as suas em Compras ou lance uma nova."}</td></tr>`;
   $("#monthly-report-cards").innerHTML = monthlyReport.cards.length
     ? monthlyReport.cards.map(row => `<tr><td>${escapeHTML(row.card.name)}</td><td>${row.count}</td><td>${money(row.total)}</td></tr>`).join("")
     : '<tr><td colspan="3" class="empty">Nenhum cartão cadastrado.</td></tr>';
-  $("#download-monthly-report").disabled = reportRows.length === 0;
+  $("#download-monthly-report").disabled = scopedReportRows.length === 0;
   renderExpenseList(
     "all-expenses",
     visibleExpenseRows.slice().reverse(),
@@ -951,12 +1050,13 @@ $("#claim-selected-expenses").addEventListener("click", async () => {
   const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
     .map(checkbox => checkbox.dataset.expenseSelect);
   if (!ids.length) return;
+  if (!confirmSplitRemoval(expenses.filter(expense => ids.includes(expense.id)))) return;
   const button = $("#claim-selected-expenses");
   button.disabled = true;
   try {
     await api("/api/expenses/bulk-assign-to-me", {
       method: "POST",
-      body: JSON.stringify({ ids })
+      body: JSON.stringify({ ids, confirmSplitRemoval: true })
     });
     await refreshSession();
     showToast(ids.length === 1 ? "Compra marcada como sua." : `${ids.length} compras marcadas como suas.`);
@@ -1057,6 +1157,11 @@ function renderTrash() {
       ? new Date(expense.deletedAt).toLocaleDateString("pt-BR")
       : "";
     const installmentLabel = expense.installments > 1 ? ` · ${expense.installments}x` : "";
+    const amountLabel = expense.amountIsInstallment
+      ? expense.installments > 1
+        ? `parcela · total ${money(Number(expense.amount) * expense.installments)}`
+        : "valor da fatura"
+      : expense.installments > 1 ? "total da compra" : "valor da compra";
     return `<div class="expense-item trash-item">
       <div class="expense-icon">🗑</div>
       <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
@@ -1067,7 +1172,7 @@ function renderTrash() {
           <button type="button" class="text-action danger" data-expense-permanent-delete="${escapeHTML(expense.id)}">Excluir definitivamente</button>
         </div>
       </div>
-      <div class="expense-amount"><strong>${money(expense.amount)}</strong></div>
+      <div class="expense-amount"><strong>${money(expense.amount)}</strong><small>${escapeHTML(amountLabel)}</small></div>
     </div>`;
   }).join("");
   element.querySelectorAll("[data-expense-restore]").forEach(button =>
@@ -1201,6 +1306,10 @@ $("#logout").addEventListener("click", async () => {
 });
 
 document.querySelectorAll("[data-expense-subpage]").forEach(button => button.addEventListener("click", () => {
+  if (button.dataset.expenseSubpage === "trash") {
+    $("#expense-menu-panel").hidden = true;
+    $("#expense-hamburger").setAttribute("aria-expanded", "false");
+  }
   expenseSubpage = button.dataset.expenseSubpage;
   document.querySelectorAll("[data-expense-subpage]").forEach(item => {
     const isActive = item === button;
@@ -1255,12 +1364,14 @@ $("#dashboard-card").addEventListener("change", event => {
   renderDashboard();
 });
 $("#download-monthly-report").addEventListener("click", () => {
-  const allRows = getDashboardRows(expenses, billMonth, dashboardCardId);
-  const rows = activeUser?.role === "admin"
-    ? allRows
-    : allRows.filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
-  const report = buildMonthlyReport(rows, users, cards);
-  const blob = new Blob([buildMonthlyReportCsv(report, billMonth)], { type: "text/csv;charset=utf-8" });
+  const report = buildMonthlyReport(lastReportRows, users, cards, {
+    contextUserId: lastReportContextUserId,
+    payments: invoicePayments,
+    month: billMonth
+  });
+  const blob = new Blob(
+    [buildMonthlyReportCsv(report, billMonth, lastReportScopeLabel)],
+    { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -1272,7 +1383,7 @@ $("#download-monthly-report").addEventListener("click", () => {
 });
 $("#download-my-expenses-jpeg").addEventListener("click", async () => {
   const rows = getDashboardRows(expenses, billMonth, dashboardCardId)
-    .filter(row => getUserExpenseAmount(row, activeUser?.id) > 0);
+    .filter(row => getUserExpenseAmount(row, activeUser?.id) !== 0);
   if (!rows.length) return;
 
   try {
@@ -1285,6 +1396,39 @@ $("#download-my-expenses-jpeg").addEventListener("click", async () => {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch (error) {
+    alert(error.message);
+  }
+});
+
+$("#expense-hamburger").addEventListener("click", () => {
+  const panel = $("#expense-menu-panel");
+  panel.hidden = !panel.hidden;
+  $("#expense-hamburger").setAttribute("aria-expanded", String(!panel.hidden));
+});
+$("#print-member-expenses").addEventListener("click", async () => {
+  if (activeUser?.role !== "admin") return;
+  const member = getUser($("#member-print-user").value);
+  if (!member) return;
+  const rows = getDashboardRows(expenses, billMonth, dashboardCardId)
+    .filter(row => row.expense.shares?.length
+      ? row.expense.shares.some(share => share.userId === member.id)
+      : row.expense.userId === member.id);
+  if (!rows.length) {
+    alert(`${member.name} não tem compras neste cartão/mês.`);
+    return;
+  }
+  try {
+    const blob = await buildMyExpensesJpeg(rows, member);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `compras-${member.name.toLowerCase().replace(/[^a-z0-9]+/gi, "-")}-${billMonth}.jpg`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    showToast(`JPEG de ${member.name} gerado com o total do mês/cartão.`);
   } catch (error) {
     alert(error.message);
   }
@@ -1379,9 +1523,14 @@ function updateInstallmentHint() {
   const range = current === installments
     ? `parcela ${current}/${installments} em ${monthLabel(referenceMonth)}`
     : `parcela ${current}/${installments} em ${monthLabel(referenceMonth)} até ${installments}/${installments} em ${monthLabel(lastMonth)}`;
-  hint.textContent = amountIsInstallment
+  const amountCents = Math.round(Number($('#expense-form [name="amount"]').value || 0) * 100);
+  const zeroWarning = !amountIsInstallment && amountCents !== 0 &&
+      Math.abs(amountCents) < installments
+    ? " Atenção: o valor é pequeno para tantas parcelas e algumas ficarão em R$ 0,00."
+    : "";
+  hint.textContent = (amountIsInstallment
     ? `O valor é o de cada parcela: ${range}.`
-    : `O valor total será dividido em ${installments} parcelas iguais: ${range}. Meses anteriores não ganham lançamento.`;
+    : `O valor total será dividido entre as ${installments} parcelas (diferença de no máximo R$ 0,01 entre elas): ${range}. Meses anteriores não ganham lançamento.`) + zeroWarning;
 }
 
 function openExpenseCreate() {
@@ -1483,6 +1632,28 @@ async function deleteExpense(id) {
     });
   } catch (error) { alert(error.message); }
 }
+// Trocar responsável nunca altera parcela nem total da fatura — só
+// redistribui entre pessoas. Apagar uma divisão existente pede
+// confirmação mostrando os valores afetados neste mês.
+function confirmSplitRemoval(expensesToChange) {
+  const shared = expensesToChange.filter(expense => expense.shares?.length);
+  if (!shared.length) return true;
+  const details = shared.map(expense => {
+    const row = getMonthExpenseRows([expense], billMonth)[0];
+    const parts = row
+      ? getInstallmentShares(expense, row.installment)
+          .map(share => `${share.userName || getUser(share.userId)?.name || "Membro"} ${money(share.amount)}`)
+          .join(" · ")
+      : expense.shares.map(share =>
+          `${share.userName || getUser(share.userId)?.name || "Membro"} ${money(share.amount)}`).join(" · ");
+    return `• ${expense.description}: ${parts}`;
+  }).join("\n");
+  return confirm(
+    "Apagar a divisão destas compras e deixar um único responsável?\n\n" +
+    `${details}\n\nO valor da parcela e o total da fatura não mudam — só a redistribuição entre pessoas.`
+  );
+}
+
 async function updateExpenseOwner(select) {
   const expense = expenses.find(item => item.id === select.dataset.expenseOwner);
   if (!expense) return;
@@ -1497,12 +1668,16 @@ async function updateExpenseOwner(select) {
   const splitAmongCardMembers = select.value === "__split__";
   const userId = select.value || null;
   if (!isCurrentlyShared && userId === previousUserId) return;
+  if (isCurrentlyShared && !splitAmongCardMembers && !confirmSplitRemoval([expense])) {
+    select.value = "__shared__";
+    return;
+  }
   select.disabled = true;
   let saved = false;
   try {
     await api(`/api/expenses/${encodeURIComponent(expense.id)}`, {
       method: "PATCH",
-      body: JSON.stringify(splitAmongCardMembers ? { splitAmongCardMembers: true } : { userId })
+      body: JSON.stringify(splitAmongCardMembers ? { splitAmongCardMembers: true } : { userId, confirmSplitRemoval: isCurrentlyShared })
     });
     saved = true;
     await refreshSession();
@@ -1526,6 +1701,7 @@ $("#expense-user").addEventListener("change", () => {
 });
 $('#expense-form [name="amount"]').addEventListener("input", () => {
   if ($("#expense-form").dataset.splitCustomized !== "true") fillEqualSplitAmounts();
+  updateInstallmentHint();
   updateExpenseSplitPanel();
 });
 for (const field of ["installments", "currentInstallment", "installmentReferenceMonth"]) {
@@ -1763,7 +1939,8 @@ onSubmit("#expense-form", async event => {
   if (splitSelected) {
     const sumCents = splitShares.reduce((sum, share) =>
       sum + (Number.isFinite(share.amount) ? Math.round(share.amount * 100) : 0), 0);
-    if (splitShares.some(share => !Number.isFinite(share.amount) || share.amount <= 0) ||
+    if (splitShares.some(share => !Number.isFinite(share.amount) || share.amount === 0 ||
+        Math.sign(share.amount) !== Math.sign(amount)) ||
         sumCents !== Math.round(amount * 100)) {
       alert("A soma dos valores da divisão precisa fechar com o valor da compra. Confira os valores por participante.");
       updateExpenseSplitPanel();
@@ -1794,6 +1971,11 @@ onSubmit("#expense-form", async event => {
     splitAmongCardMembers,
     ...(splitSelected ? { splitShares } : {})
   };
+  const existingExpense = id ? expenses.find(item => item.id === id) : null;
+  if (existingExpense?.shares?.length && !splitAmongCardMembers && !splitSelected) {
+    if (!confirmSplitRemoval([existingExpense])) return;
+    expenseData.confirmSplitRemoval = true;
+  }
   try {
     await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {
       method: id ? "PATCH" : "POST",
@@ -1915,7 +2097,10 @@ function importDuplicateStatus(row, consumed) {
     const existingCents = expense.amountIsInstallment
       ? Math.round(Number(expense.amount) * 100)
       : Math.round(Math.round(Number(expense.amount) * 100) / Math.max(1, Number(expense.installments) || 1));
-    const centsDiff = Math.abs(existingCents - Math.round(Number(row.amount) * 100));
+    const expectedCents = row.kind === "credit"
+      ? -Math.abs(Math.round(Number(row.amount) * 100))
+      : Math.round(Number(row.amount) * 100);
+    const centsDiff = Math.abs(existingCents - expectedCents);
     const isLast = Number(row.installmentNumber || 1) === Number(row.installments || 1);
     if (centsDiff > 0 && !(isLast && centsDiff <= 1)) continue;
     if (String(expense.date).slice(5) !== String(row.date).slice(5)) continue;
@@ -1938,7 +2123,7 @@ function importedChargesAlreadyListed() {
   const charges = Number(importedInvoiceSummary?.chargesTotal || 0);
   if (!charges) return 0;
   const listed = importedRows
-    .filter(row => /juros|multa|iof|encargos/i.test(row.description))
+    .filter(row => row.checked && /juros|multa|iof|encargos/i.test(row.description))
     .reduce((sum, row) => sum + Math.round(Number(row.amount) * 100), 0) / 100;
   return Math.min(charges, listed);
 }
@@ -1949,28 +2134,50 @@ function renderImportedRows() {
   const destinationLabel = importedDestination
     ? `${destinationCard ? `${destinationCard.name} • ${destinationCard.digits}` : "cartão selecionado"} · fatura de ${new Date(`${importedDestination.month}-15T12:00:00`).toLocaleDateString("pt-BR", { month: "long", year: "numeric" })}`
     : "";
-  $("#import-selected").disabled = !importedRows.some(row => row.checked) || !importedDestination?.cardId;
+  const selectedPurchases = importedRows.filter(row => row.checked);
+  const selectedCredits = importedCredits.filter(row => row.checked);
+  $("#import-selected").disabled =
+    (!selectedPurchases.length && !selectedCredits.length) || !importedDestination?.cardId;
   $("#import-selected").textContent = importedDestination
     ? `Importar para ${destinationLabel}` : "Importar selecionadas";
   if (!importedRows.length && !importedCredits.length && !importedPayments.length) {
     container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>';
     return;
   }
-  const selectedCount = importedRows.filter(row => row.checked).length;
-  const selectedTotal = importedRows.reduce((sum, row) =>
-    sum + (row.checked ? Math.round(Number(row.amount) * 100) : 0), 0
-  ) / 100;
+  const centsOf = rows => rows.reduce(
+    (sum, row) => sum + Math.round(Number(row.amount) * 100), 0);
+  const selectedTotal = centsOf(selectedPurchases) / 100;
   const summary = importedInvoiceSummary || {};
+  // Duplicados são marcados consumindo cada compra existente uma vez
+  // (multiconjunto), na ordem da prévia: compras, créditos e encargos.
+  const consumed = new Set();
+  const purchaseDuplicates = importedRows.map(row => importDuplicateStatus(row, consumed));
+  const creditDuplicates = importedCredits.map(row => importDuplicateStatus(row, consumed));
   const chargesListed = importedChargesAlreadyListed();
-  const chargesToLaunch = Math.max(0,
+  const chargesAlreadyLaunched = importedDestination && [...expenses, ...deletedExpenses].some(expense =>
+    expense.cardId === importedDestination.cardId &&
+    expense.description.trim().toUpperCase() === "ENCARGOS DA FATURA" &&
+    getMonthExpenseRows([expense], importedDestination.month).length)
+    ? "já lançado" : null;
+  const chargesToLaunch = chargesAlreadyLaunched ? 0 : Math.max(0,
     Math.round((Number(summary.chargesTotal || 0) - chargesListed) * 100)) / 100;
   const effectiveCharges = importedChargesChecked && chargesToLaunch > 0
     ? chargesToLaunch : 0;
   const reconciliation = reconcileInvoice(
-    { ...summary, credits: importedCredits, chargesTotal: effectiveCharges },
+    { ...summary, credits: selectedCredits, chargesTotal: effectiveCharges },
     selectedTotal,
     importedInvoiceTotalOverride
   );
+  // O que efetivamente entra no sistema: selecionado menos o que já está
+  // acompanhado/na lixeira (não será duplicado), com crédito abatendo.
+  const trackedPurchasesCents = centsOf(selectedPurchases.filter((row, index) =>
+    purchaseDuplicates[importedRows.indexOf(row)]));
+  const trackedCreditsCents = centsOf(selectedCredits.filter(row =>
+    creditDuplicates[importedCredits.indexOf(row)]));
+  const newPurchasesCents = centsOf(selectedPurchases) - trackedPurchasesCents;
+  const newCreditsCents = centsOf(selectedCredits) - trackedCreditsCents;
+  const effectiveNewCents = newPurchasesCents - newCreditsCents +
+    Math.round(effectiveCharges * 100);
   const formatDate = row => new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR");
   const kindSelect = (row, group, index) => `
     <select data-kind-group="${group}" data-kind-index="${index}" aria-label="Tipo do lançamento">
@@ -1979,19 +2186,25 @@ function renderImportedRows() {
       <option value="payment" ${row.kind === "payment" ? "selected" : ""}>Pagamento</option>
       <option value="info">Excluir da prévia</option>
     </select>`;
-  const consumed = new Set();
   const purchases = importedRows.map((row, index) => {
-    const duplicate = importDuplicateStatus(row, consumed);
+    const duplicate = purchaseDuplicates[index];
     return `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
       <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois${duplicate ? ` · <span class="import-duplicate">${escapeHTML(duplicate)}</span>` : ""}</small>${kindSelect(row, "debit", index)}</div>
       <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
     </div>`;
   }).join("");
-  const creditRows = [...importedCredits.map((row, index) => ({ row, group: "credit", index })),
-    ...importedPayments.map((row, index) => ({ row, group: "payment", index }))].map(({ row, group, index }) => `
-    <div class="import-row import-credit-row"><span class="import-badge">${row.kind === "payment" ? "Pagamento" : "Crédito"}</span>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · fora da soma e da importação</small>${kindSelect(row, group, index)}</div>
+  const creditRows = importedCredits.map((row, index) => {
+    const duplicate = creditDuplicates[index];
+    return `
+    <div class="import-row import-credit-row"><label class="import-check"><input type="checkbox" data-credit-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · crédito fora da soma das compras; entra como lançamento negativo sem responsável, abatendo o total do mês${duplicate ? ` · <span class="import-duplicate">${escapeHTML(duplicate)}</span>` : ""}</small>${kindSelect(row, "credit", index)}</div>
+      <div class="expense-amount"><strong>− ${money(row.amount)}</strong></div>
+    </div>`;
+  }).join("");
+  const paymentRows = importedPayments.map((row, index) => `
+    <div class="import-row import-credit-row"><span class="import-badge">Pagamento</span>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · pagamento da fatura anterior: fora da soma e da importação</small>${kindSelect(row, "payment", index)}</div>
       <div class="expense-amount"><strong>− ${money(row.amount)}</strong></div>
     </div>`).join("");
   const totalValue = reconciliation.invoiceTotal === null
@@ -2006,23 +2219,35 @@ function renderImportedRows() {
     ${destinationLabel ? `<div class="import-reconcile-status ok">Destino congelado desta prévia: <strong>${escapeHTML(destinationLabel)}</strong>. Trocar o mês ou o cartão na tela não muda para onde ela será importada.</div>` : ""}
     <p class="import-section-title">Compras (${importedRows.length})</p>
     ${purchases || '<div class="empty">Nenhuma compra encontrada.</div>'}
-    <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>
-    ${creditRows ? `<p class="import-section-title">Créditos e pagamentos detectados</p>${creditRows}` : ""}
+    <div class="import-total"><span>Total de compras selecionado (${selectedPurchases.length})</span><strong>${money(selectedTotal)}</strong></div>
+    ${creditRows ? `<p class="import-section-title">Créditos e estornos (${importedCredits.length})</p>${creditRows}` : ""}
+    ${paymentRows ? `<p class="import-section-title">Pagamentos detectados</p>${paymentRows}` : ""}
     <div class="import-reconcile">
       <p class="import-section-title">Conciliação com a fatura</p>
       <div class="import-reconcile-row"><span>Compras selecionadas</span><strong>${money(selectedTotal)}</strong></div>
-      ${reconciliation.credits ? `<div class="import-reconcile-row"><span>Créditos detectados</span><strong>− ${money(reconciliation.credits)}</strong></div>` : ""}
+      ${selectedCredits.length ? `<div class="import-reconcile-row"><span>Créditos selecionados (fora da soma das compras)</span><strong>− ${money(centsOf(selectedCredits) / 100)}</strong></div>` : ""}
       ${chargesToLaunch > 0 ? `<label class="import-reconcile-row"><span><input type="checkbox" id="import-charges" ${importedChargesChecked ? "checked" : ""} /> Lançar encargos da fatura</span><strong>+ ${money(chargesToLaunch)}</strong></label>` : ""}
-      ${chargesListed > 0 ? `<div class="import-reconcile-row"><span>Encargos já nas linhas acima</span><strong>${money(chargesListed)}</strong></div>` : ""}
+      ${chargesAlreadyLaunched ? `<div class="import-reconcile-row"><span>Encargos já lançados neste mês</span><strong>não duplicar</strong></div>` : ""}
+      ${chargesListed > 0 ? `<div class="import-reconcile-row"><span>Encargos já nas linhas selecionadas</span><strong>${money(chargesListed)}</strong></div>` : ""}
       ${reconciliation.previousNet ? `<div class="import-reconcile-row"><span>Saldo anterior − pagamentos</span><strong>${reconciliation.previousNet < 0 ? "− " : "+ "}${money(Math.abs(reconciliation.previousNet))}</strong></div>` : ""}
       <div class="import-reconcile-row"><span>Total calculado</span><strong>${money(reconciliation.calculated)}</strong></div>
       <label class="import-reconcile-total">Total da fatura (R$)
         <input id="import-invoice-total" type="text" inputmode="decimal" value="${totalValue}" placeholder="0,00" />
       </label>
       ${differenceLine}
+      <p class="import-section-title">O que entra no sistema</p>
+      <div class="import-reconcile-row"><span>Compras novas</span><strong>${money(newPurchasesCents / 100)}</strong></div>
+      ${trackedPurchasesCents ? `<div class="import-reconcile-row"><span>Já acompanhado/lixeira (não entra de novo)</span><strong>${money(trackedPurchasesCents / 100)}</strong></div>` : ""}
+      ${newCreditsCents ? `<div class="import-reconcile-row"><span>Créditos novos (abatimento)</span><strong>− ${money(newCreditsCents / 100)}</strong></div>` : ""}
+      ${effectiveCharges ? `<div class="import-reconcile-row"><span>Encargos a lançar</span><strong>+ ${money(effectiveCharges)}</strong></div>` : ""}
+      <div class="import-reconcile-row"><span><strong>Efetivamente novo no mês</strong></span><strong>${money(effectiveNewCents / 100)}</strong></div>
     </div>`;
   container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
     importedRows[Number(input.dataset.row)].checked = input.checked;
+    renderImportedRows();
+  }));
+  container.querySelectorAll("[data-credit-row]").forEach(input => input.addEventListener("change", () => {
+    importedCredits[Number(input.dataset.creditRow)].checked = input.checked;
     renderImportedRows();
   }));
   container.querySelectorAll("[data-kind-group]").forEach(select => select.addEventListener("change", () => {
@@ -2033,7 +2258,7 @@ function renderImportedRows() {
     if (!row) return;
     row.kind = select.value;
     if (select.value === "debit") { row.checked = true; importedRows.push(row); }
-    else if (select.value === "credit") importedCredits.push(row);
+    else if (select.value === "credit") { row.checked = true; importedCredits.push(row); }
     else if (select.value === "payment") importedPayments.push(row);
     renderImportedRows();
   }));
@@ -2114,7 +2339,8 @@ $("#invoice-file").addEventListener("change", async event => {
 $("#import-selected").addEventListener("click", async () => {
   if (importingExpenses) return;
   const selected = importedRows.filter(row => row.checked);
-  if (!selected.length) return;
+  const selectedCredits = importedCredits.filter(row => row.checked);
+  if (!selected.length && !selectedCredits.length) return;
   const button = $("#import-selected");
   if (!importedDestination?.cardId) { alert("Selecione o cartão desta fatura e envie o arquivo de novo."); return; }
   importingExpenses = true;
@@ -2123,24 +2349,33 @@ $("#import-selected").addEventListener("click", async () => {
   button.textContent = "Importando…";
   $("#import-loading").hidden = false;
   try {
-    const chargesToLaunch = importedChargesChecked
+    const chargesAlreadyLaunched = [...expenses, ...deletedExpenses].some(expense =>
+      expense.cardId === importedDestination.cardId &&
+      expense.description.trim().toUpperCase() === "ENCARGOS DA FATURA" &&
+      getMonthExpenseRows([expense], importedDestination.month).length);
+    const chargesToLaunch = importedChargesChecked && !chargesAlreadyLaunched
       ? Math.max(0, Math.round((Number(importedInvoiceSummary?.chargesTotal || 0) -
           importedChargesAlreadyListed()) * 100)) / 100
       : 0;
-    const rowsToImport = chargesToLaunch > 0
-      ? [...selected, {
-          description: "ENCARGOS DA FATURA",
-          amount: chargesToLaunch,
-          date: `${importedDestination.month}-01`,
-          installments: 1,
-          installmentNumber: 1
-        }]
-      : selected;
+    const rowsToImport = [
+      ...selected,
+      ...selectedCredits.map(row => ({ ...row, kind: "credit" })),
+      ...(chargesToLaunch > 0
+        ? [{
+            description: "ENCARGOS DA FATURA",
+            amount: chargesToLaunch,
+            date: `${importedDestination.month}-01`,
+            installments: 1,
+            installmentNumber: 1
+          }]
+        : [])
+    ];
     const requestBody = {
       cardId: importedDestination.cardId,
       expenses: rowsToImport.map(row => ({
         description: row.description,
         amount: row.amount,
+        kind: row.kind === "credit" ? "credit" : "debit",
         date: row.date,
         installments: row.installments || 1,
         amountIsInstallment: true,
@@ -2172,7 +2407,7 @@ $("#import-selected").addEventListener("click", async () => {
     $("#import-loading").hidden = true;
     button.removeAttribute("aria-busy");
     button.textContent = "Importar selecionadas";
-    button.disabled = !importedRows.some(row => row.checked) || !importedDestination?.cardId;
+    button.disabled = (!importedRows.some(row => row.checked) && !importedCredits.some(row => row.checked)) || !importedDestination?.cardId;
   }
 });
 

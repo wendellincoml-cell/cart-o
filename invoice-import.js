@@ -1,10 +1,14 @@
 // Leitura de fatura (PDF/CSV) feita no navegador.
 //
 // Regra do Wendel (2026-12-17): valores negativos (pagamento da fatura
-// anterior, créditos/estornos) NÃO entram na soma dos lançamentos. A prévia
-// mostra compras, créditos/pagamentos separados e concilia com o total da
-// fatura lido do documento: débitos selecionados − créditos + encargos
+// anterior, créditos/estornos) NÃO entram na soma das compras. A prévia
+// mostra compras, créditos e pagamentos separados e concilia com o total
+// da fatura lido do documento: débitos selecionados − créditos + encargos
 // (+ saldo anterior − pagamentos, quando lidos) = total da fatura.
+// Crédito/estorno selecionado entra no sistema como lançamento negativo
+// sem responsável, abatendo o total do cartão/mês — assim a fatura fecha
+// no sistema sem desmarcar manualmente as compras anuladas. Pagamento da
+// fatura anterior nunca vira lançamento.
 
 // Fronteira de número: 1234,56 (sem ponto de milhar) vale inteiro e nunca
 // casa dentro de outro número/data (18.11.2026 não vira R$ 18,11).
@@ -122,7 +126,7 @@ function invoiceEntry(description, rawAmount, date, installmentText, defaultMont
     date: normalizedDate,
     installmentNumber: number,
     installments: count,
-    checked: kind === "debit"
+    checked: kind === "debit" || kind === "credit"
   };
 }
 
