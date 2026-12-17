@@ -139,6 +139,7 @@ await db.exec(`
   );
 
   CREATE TABLE IF NOT EXISTS family_invitations (
+    id TEXT,
     code TEXT PRIMARY KEY,
     family_id TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'member',
@@ -324,6 +325,21 @@ try {
   await db.exec("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT 'person'");
 } catch {
   // A coluna já existe em bancos iniciados após esta atualização.
+}
+
+try {
+  await db.exec("ALTER TABLE family_invitations ADD COLUMN id TEXT");
+} catch {
+  // A coluna já existe em bancos iniciados após esta atualização.
+}
+// Convites antigos ganham um identificador revogável sem expor o código:
+// o id é derivado do hash já guardado e só é listado para administradores.
+await db.run("UPDATE family_invitations SET id = code WHERE id IS NULL");
+try {
+  await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS family_invitations_id_idx ON family_invitations(id)");
+} catch {
+  // Índice já existe ou o banco não permite criá-lo agora; a revogação
+  // continua funcionando pela busca por id + família.
 }
 
 const familyCount = await db.get("SELECT COUNT(*) AS count FROM families");

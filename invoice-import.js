@@ -6,8 +6,10 @@
 // fatura lido do documento: débitos selecionados − créditos + encargos
 // (+ saldo anterior − pagamentos, quando lidos) = total da fatura.
 
+// Fronteira de número: 1234,56 (sem ponto de milhar) vale inteiro e nunca
+// casa dentro de outro número/data (18.11.2026 não vira R$ 18,11).
 const AMOUNT_PATTERN =
-  /\(\s*\d{1,3}(?:\.\d{3})*,\d{2}\s*\)|(?:-\s*)?(?:R\$\s*)?-?\s*\d{1,3}(?:\.\d{3})*,\d{2}(?:\s*-|\s+CR\b|\s+C\b)?|-?\d+\.\d{2}/gi;
+  /(?<![\d.,])\(\s*(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}\s*\)|(?<![\d.,])(?:-\s*)?(?:R\$\s*)?-?\s*(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?:\s*-|\s+CR\b|\s+C\b)?(?![\d.,])|(?<![\d.,])-?\d+\.\d{2}(?![\d.])/gi;
 
 function normalizeText(value) {
   return String(value || "")
@@ -62,27 +64,39 @@ function normalizeDate(value, defaultMonth) {
 }
 
 function parseInstallmentDetails(value) {
-  const match = String(value || "").match(/(\d+)\s*(?:\/|de)\s*(\d+)/i);
+  const text = String(value || "");
+  // Só é parcelamento com contexto: "parc LOJA 03/10", "LOJA 3/10" no fim da
+  // descrição ou coluna própria "3/10". "CAMISA 2/3 MANGA" e "KIT 3 DE 10"
+  // são descrição do produto, não parcela.
+  const match =
+    text.match(/\bparc(?:ela|elado)?\b[^0-9]*(\d+)\s*\/\s*(\d+)/i) ||
+    text.match(/(\d+)\s*\/\s*(\d+)\s*$/) ||
+    text.match(/^\s*(\d+)\s*(?:\/|de)\s*(\d+)\s*$/i);
   const number = match ? Number(match[1]) : 1;
   const count = match ? Number(match[2]) : 1;
-  return number > 0 && count >= number ? { number, count } : { number: 1, count: 1 };
+  return number > 0 && count >= number && count <= 36
+    ? { number, count }
+    : { number: 1, count: 1 };
 }
 
-const PAYMENT_PATTERN = /\bpagamentos?\b/;
+const PAYMENT_PATTERN =
+  /\bpagamento\s+(?:da|de|do)?\s*fatura\b|\bpagamento via conta\b|\bpagamentos efetuados\b|\bpgto\.?\s*(?:da\s+)?fatura\b|\bpagamento fatura anterior\b/;
 const INFO_PATTERN =
-  /saldo anterior|total da fatura|total desta fatura|total a pagar|pagamento minimo|pagamento efetuado em|limite|total dos pagamentos|total dos lancamentos|lancamentos atuais|lancamentos no cartao|vencimento|proximo fechamento|parcelas futuras|proximas faturas|fatura anterior|principal \(r\$|nome do pagador|nome do beneficiario|valor do documento/;
+  /^(?:[^a-z0-9]+|[a-z]\s+)?(?:saldo anterior|total da fatura|total desta fatura|total a pagar|pagamento minimo|pagamento efetuado em|total dos pagamentos|total dos lancamentos|lancamentos atuais|lancamentos no cartao|vencimento|proximo fechamento|parcelas futuras|proximas faturas|fatura anterior|principal \(r\$|nome do pagador|nome do beneficiario|valor do documento|subtotal|total)\b|^limite\b.*\b(?:credito|total|disponivel|utilizado)\b/;
 const CREDIT_PATTERN =
-  /^credito\b|\bestorno\b|\bdevolucao\b|\bdesconto\b|\bcashback\b|\breembolso\b|ajuste a credito|^ajuste\b/;
+  /^credito\b(?!\s+pessoal)|\bestorno\b|\bdevolucao\b|\bdesconto\b|\bcashback\b|\breembolso\b|ajuste a credito/;
 
 // Classifica a linha: "debit" (compra), "credit" (crédito/estorno),
 // "payment" (pagamento da fatura anterior) ou "info" (subtotal/resumo).
+// Contexto importa: "pagamento boleto" é compra, "crédito pessoal" é débito,
+// "ajuste tarifa" positivo é cobrança e loja com "limite" no nome é compra.
 export function classifyInvoiceRow(description, amount) {
   const text = normalizeText(description);
   if (/pagamento minimo|pagamento efetuado em|total dos pagamentos/.test(text)) return "info";
   if (PAYMENT_PATTERN.test(text)) return "payment";
   if (INFO_PATTERN.test(text)) return "info";
-  if (CREDIT_PATTERN.test(text)) return "credit";
   if (amount < 0) return "credit";
+  if (CREDIT_PATTERN.test(text)) return "credit";
   return "debit";
 }
 
@@ -91,11 +105,21 @@ function invoiceEntry(description, rawAmount, date, installmentText, defaultMont
   if (!description || amount === 0) return null;
   const kind = classifyInvoiceRow(description, amount);
   const { number, count } = parseInstallmentDetails(installmentText);
+  let normalizedDate = normalizeDate(date, defaultMonth);
+  if (count > 1 && number > 1 && defaultMonth) {
+    // Parcela antiga com data DD/MM no mesmo mês da fatura é do ano anterior
+    // (ex.: 15/01, parcela 12/12, na fatura de janeiro).
+    const [billYear, billMonth] = defaultMonth.split("-").map(Number);
+    const [year, month] = normalizedDate.split("-").map(Number);
+    if (year === billYear && month >= billMonth) {
+      normalizedDate = `${year - 1}-${normalizedDate.slice(5)}`;
+    }
+  }
   return {
     kind,
     description,
     amount: Math.abs(amount),
-    date: normalizeDate(date, defaultMonth),
+    date: normalizedDate,
     installmentNumber: number,
     installments: count,
     checked: kind === "debit"
@@ -132,11 +156,16 @@ function labeledAmount(lines, patterns, { exclude = /minimo|financiad|limite/ } 
       const match = normalized.match(pattern);
       if (!match || exclude.test(normalized)) continue;
       const after = lines[i].slice(match.index + match[0].length);
+      if (/^\s*anterior\b/i.test(normalizeText(after))) continue;
       const tokens = amountTokens(after).filter(token => token.value !== 0);
       if (tokens.length) return Math.abs(tokens[0].value);
-      // Rótulo numa linha e valor na seguinte ("O total da sua fatura é:").
-      const next = amountTokens(lines[i + 1] || "").filter(token => token.value !== 0);
-      if (next.length) return Math.abs(next[0].value);
+      // Rótulo numa linha e valor na seguinte ("O total da sua fatura é:"),
+      // só quando a linha seguinte começa pelo valor (não é outro rótulo).
+      const nextLine = String(lines[i + 1] || "").trim();
+      if (/^(?:R\$\s*)?-?\s*[\d(]/.test(nextLine)) {
+        const next = amountTokens(nextLine).filter(token => token.value !== 0);
+        if (next.length) return Math.abs(next[0].value);
+      }
     }
   }
   return null;
@@ -185,16 +214,35 @@ export function parseInvoiceCSV(text, defaultMonth) {
     return result;
   };
   const header = split(lines[0]).map(value => normalizeText(value));
-  const findIndex = terms => header.findIndex(name => terms.some(term => name.includes(term)));
-  const descriptionIndex = findIndex(["descr", "estabele", "loja", "merchant", "compra", "lancamento"]);
-  const creditIndex = findIndex(["credito"]);
-  const amountIndex = header.findIndex(name =>
-    ["valor", "amount", "total", "debito"].some(term => name.includes(term)) && !name.includes("credito")
-  );
-  const dateIndex = findIndex(["data", "date"]);
+  // Mapeamento por cabeçalho com prioridade, não substring solta:
+  // "Cartão de crédito" não é coluna de crédito e "Valor da parcela" vence
+  // "Valor total" (que seria salvo como valor de cada parcela).
+  const findByPriority = patterns => {
+    for (const pattern of patterns) {
+      const index = header.findIndex(name => pattern.test(name));
+      if (index >= 0) return index;
+    }
+    return -1;
+  };
+  const descriptionIndex = findByPriority([
+    /^(descricao|estabelecimento|loja|merchant|compra|lancamento)$/,
+    /descricao|estabelecimento|merchant/
+  ]);
+  const creditIndex = findByPriority([/^credito$/, /^valor (?:de )?credito$/, /^credit$/]);
+  const amountIndex = findByPriority([
+    /^valor da parcela$/, /^parcela \(r\$\)$/, /^valor parcela$/,
+    /^(valor|amount|debito)$/, /^valor (?:da compra|do lancamento)$/,
+    /valor/, /^total$/
+  ]);
+  const dateIndex = findByPriority([/^(data|date)$/, /^data (?:da compra|do lancamento)$/]);
   const installmentIndex = header.findIndex(name =>
-    (name.includes("parcela") || name.includes("installment")) && !name.includes("valor")
-  );
+    /^(parcela|parcelas|installment)$/.test(name));
+  const currentInstallmentIndex = findByPriority([
+    /^parcela atual$/, /^numero da parcela$/, /^installment number$/
+  ]);
+  const totalInstallmentsIndex = findByPriority([
+    /^(?:total de )?parcelas$/, /^quantidade de parcelas$/, /^installments$/
+  ]);
   for (const line of lines.slice(1)) {
     const columns = split(line);
     const description = columns[descriptionIndex >= 0 ? descriptionIndex : 0] || "Compra importada";
@@ -202,11 +250,16 @@ export function parseInvoiceCSV(text, defaultMonth) {
     const rawAmount = creditValue !== 0
       ? -Math.abs(creditValue)
       : columns[amountIndex >= 0 ? amountIndex : 1];
+    const installmentText = installmentIndex >= 0
+      ? columns[installmentIndex]
+      : currentInstallmentIndex >= 0 && totalInstallmentsIndex >= 0
+        ? `${columns[currentInstallmentIndex]}/${columns[totalInstallmentsIndex]}`
+        : description;
     const entry = invoiceEntry(
       description,
       rawAmount,
-      columns[dateIndex >= 0 ? dateIndex : 2],
-      columns[installmentIndex],
+      dateIndex >= 0 ? columns[dateIndex] : "",
+      installmentText,
       defaultMonth
     );
     if (entry?.kind === "info" && /total/.test(normalizeText(description)) && invoice.invoiceTotal === null) {
@@ -249,15 +302,26 @@ function splitColumns(line) {
 export function parseInvoicePdf(lines, defaultMonth) {
   const invoice = { ...emptyInvoice(), ...readInvoiceSummary(lines) };
   let futureInstallments = false;
+  let pendingFutureTitle = false;
   for (const raw of lines) {
     const line = String(raw).replace(/\s+/g, " ").trim();
     if (!line) continue;
     const normalized = normalizeText(line);
-    if (/compras parceladas.*proximas faturas|parcelas futuras/.test(normalized)) {
+    if (/compras parceladas.*proximas faturas|parcelas futuras|proximas faturas/.test(normalized) ||
+        (pendingFutureTitle && /proximas faturas/.test(normalized))) {
       futureInstallments = true;
+      pendingFutureTitle = false;
       continue;
     }
-    if (futureInstallments) continue;
+    pendingFutureTitle = /^compras parceladas\b/.test(normalized);
+    if (futureInstallments) {
+      // A seção de futuras termina num novo cabeçalho de lançamentos/encargos.
+      if (/lancamentos:|compras e saques|produtos e servicos|encargos cobrados|resumo da fatura/.test(normalized)) {
+        futureInstallments = false;
+      } else {
+        continue;
+      }
+    }
     for (const segment of splitColumns(line)) {
       const dateMatch = segment.match(/(?<!\d)(\d{2})[./-](\d{2})(?:[./-](\d{2,4}))?(?!\d)/);
       if (!dateMatch) continue;
@@ -271,7 +335,10 @@ export function parseInvoicePdf(lines, defaultMonth) {
       const beforeAmount = segment.slice(dateMatch.index + dateMatch[0].length, amountToken.index);
       const afterAmount = segment.slice(amountToken.index + amountToken.text.length);
       const installmentText = `${beforeAmount} ${afterAmount}`;
-      const installmentMatch = beforeAmount.match(/\d+\s*(?:\/|de)\s*\d+/i);
+      const installment = parseInstallmentDetails(beforeAmount);
+      const installmentMatch = installment.count > 1
+        ? beforeAmount.match(/\d+\s*\/\s*\d+/)
+        : null;
       let description = beforeAmount
         .replace(installmentMatch?.[0] || "", "")
         .replace(/\bR\$\s*/gi, "")

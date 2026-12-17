@@ -37,6 +37,8 @@ let importedCredits = [];
 let importedPayments = [];
 let importedInvoiceSummary = null;
 let importedInvoiceTotalOverride = null;
+let importedDestination = null;
+let importedChargesChecked = true;
 let importingExpenses = false;
 
 const colorOptions = [
@@ -226,7 +228,60 @@ function clearIdempotencyKey(element) {
   delete element.dataset.idempotencyKey;
 }
 
+function clearImportPreview() {
+  importedRows = [];
+  importedCredits = [];
+  importedPayments = [];
+  importedInvoiceSummary = null;
+  importedInvoiceTotalOverride = null;
+  importedDestination = null;
+  importedChargesChecked = true;
+  const fileInput = $("#invoice-file");
+  if (fileInput) fileInput.value = "";
+  const fileName = $("#file-name");
+  if (fileName) fileName.textContent = "Nenhum arquivo selecionado";
+  const list = $("#import-list");
+  if (list) list.innerHTML = '<div class="empty">Selecione uma fatura para começar</div>';
+  const button = $("#import-selected");
+  if (button) button.disabled = true;
+}
+
+// Logout/troca de conta não pode vazar prévia, filtros nem convite gerado
+// para a próxima pessoa no mesmo navegador.
+function clearSessionState() {
+  clearImportPreview();
+  users = []; familyMembers = []; cards = []; categories = [];
+  expenses = []; deletedExpenses = []; budgets = []; invoicePayments = [];
+  activeUser = null; canLinkInvitation = false;
+  billMonth = new Date().toISOString().slice(0, 7);
+  dashboardCardId = "all";
+  expenseOwnerFilterId = null;
+  expenseRecordsMode = false;
+  expenseSubpage = "selection";
+  document.querySelectorAll("form").forEach(form => form.reset());
+  document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+  const inviteResult = $("#invite-result");
+  if (inviteResult) inviteResult.value = "";
+  const inviteCode = $("#invite-code");
+  if (inviteCode) inviteCode.textContent = "";
+  const billMonthInput = $("#bill-month");
+  if (billMonthInput) billMonthInput.value = billMonth;
+  document.querySelectorAll("[data-expense-subpage]").forEach(button => {
+    const isActive = button.dataset.expenseSubpage === "selection";
+    button.classList.toggle("active", isActive);
+    button.setAttribute("aria-pressed", String(isActive));
+  });
+  $("#expense-selection")?.classList.add("active");
+  $("#my-expenses")?.classList.remove("active");
+  $("#expense-trash")?.classList.remove("active");
+  document.querySelectorAll(".nav-item").forEach(button =>
+    button.classList.toggle("active", button.dataset.page === "dashboard"));
+  document.querySelectorAll(".page").forEach(page =>
+    page.classList.toggle("active", page.id === "dashboard"));
+}
+
 function applySession(data) {
+  if (activeUser && data.user && activeUser.id !== data.user.id) clearSessionState();
   activeUser = data.user;
   canLinkInvitation = Boolean(data.canLinkInvitation);
   users = data.users || [];
@@ -254,9 +309,12 @@ function renderOptions() {
   $("#expense-card").innerHTML = cards.map(card =>
     `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`
   ).join("");
+  const previousImportCard = importedDestination?.cardId || $("#import-card").value;
   $("#import-card").innerHTML = cards.length
     ? cards.map(card => `<option value="${escapeHTML(card.id)}">${escapeHTML(card.name)} • ${escapeHTML(card.digits)}</option>`).join("")
     : '<option value="">Cadastre um cartão antes de importar</option>';
+  if (cards.some(card => card.id === previousImportCard)) $("#import-card").value = previousImportCard;
+  document.querySelector('[data-page="invoice"]')?.toggleAttribute("hidden", activeUser?.role !== "admin");
   $("#expense-category").innerHTML = `<option value="">Sem categoria</option>` + categories.map(category =>
     `<option value="${escapeHTML(category.id)}">${escapeHTML(category.name)}</option>`
   ).join("");
@@ -1136,8 +1194,8 @@ onSubmit("#reset-password-form", async event => {
 });
 
 $("#logout").addEventListener("click", async () => {
-  await api("/api/auth/logout", { method: "POST", body: "{}" });
-  activeUser = null;
+  try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } catch { /* limpa mesmo assim */ }
+  clearSessionState();
   $("#app-shell").hidden = true;
   $("#login-screen").hidden = false;
 });
@@ -1613,6 +1671,7 @@ function openUserCreate() {
   $("#user-modal-title").textContent = "Convidar membro";
   setUserEditFieldsVisible(false);
   open("#user-modal");
+  renderActiveInvitations();
 }
 function openUserEdit(id) {
   const user = users.find(item => item.id === id);
@@ -1641,6 +1700,30 @@ async function deleteUser(id) {
 }
 $("#open-user").addEventListener("click", openUserCreate);
 $("#user-form [name=role]").addEventListener("change", () => renderUserCardAccess());
+async function renderActiveInvitations() {
+  const container = $("#invite-active-list");
+  if (!container || activeUser?.role !== "admin") return;
+  try {
+    const { invitations } = await api("/api/invitations");
+    container.innerHTML = invitations.length
+      ? `<p class="import-section-title">Convites ativos</p>` + invitations.map(invitation => `
+        <div class="import-row"><span class="import-badge">${invitation.role === "admin" ? "Admin" : "Membro"}</span>
+          <div class="expense-info"><strong>Convite de ${escapeHTML(invitation.createdByName || "administrador")}</strong>
+          <small>Expira em ${new Date(invitation.expiresAt).toLocaleDateString("pt-BR")}</small></div>
+          <button type="button" class="secondary" data-revoke-invite="${escapeHTML(invitation.id)}">Revogar</button>
+        </div>`).join("")
+      : "";
+    container.querySelectorAll("[data-revoke-invite]").forEach(button =>
+      button.addEventListener("click", async () => {
+        if (!confirm("Revogar este convite? O link deixará de funcionar.")) return;
+        try {
+          await api(`/api/invitations/${encodeURIComponent(button.dataset.revokeInvite)}`,
+            { method: "DELETE", body: "{}" });
+          await renderActiveInvitations();
+        } catch (error) { alert(error.message); }
+      }));
+  } catch { container.innerHTML = ""; }
+}
 $("#generate-invite").addEventListener("click", async () => {
   try {
     const invitation = await api("/api/invitations", {
@@ -1650,6 +1733,7 @@ $("#generate-invite").addEventListener("click", async () => {
     $("#invite-result").value = invitation.link;
     $("#invite-code").textContent = `Código: ${invitation.code}`;
     $("#invite-help").textContent = "Convite válido por 7 dias.";
+    await renderActiveInvitations();
   } catch (error) { alert(error.message); }
 });
 document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
@@ -1804,9 +1888,62 @@ onSubmit("#budget-form", async event => {
   } catch (error) { alert(error.message); }
 });
 
+function importDuplicateStatus(row, consumed) {
+  if (!importedDestination) return null;
+  const normalize = value => String(value || "").normalize("NFD")
+    .replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const monthIndex = month => Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7));
+  const candidates = [
+    ...expenses.map(expense => ({ expense, inTrash: false })),
+    ...deletedExpenses.map(expense => ({ expense, inTrash: true }))
+  ].filter(({ expense }) => expense.cardId === importedDestination.cardId && !consumed.has(expense.id));
+  for (const { expense, inTrash } of candidates) {
+    if (Number(expense.installments) !== Number(row.installments || 1)) continue;
+    const left = normalize(expense.description).split(" ");
+    const right = normalize(row.description).split(" ");
+    const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
+    if (!(shorter.length >= 2 && shorter.every((token, i) => longer[i] === token)) &&
+        normalize(expense.description) !== normalize(row.description)) continue;
+    const existingCents = expense.amountIsInstallment
+      ? Math.round(Number(expense.amount) * 100)
+      : Math.round(Math.round(Number(expense.amount) * 100) / Math.max(1, Number(expense.installments) || 1));
+    const centsDiff = Math.abs(existingCents - Math.round(Number(row.amount) * 100));
+    const isLast = Number(row.installmentNumber || 1) === Number(row.installments || 1);
+    if (centsDiff > 0 && !(isLast && centsDiff <= 1)) continue;
+    if (String(expense.date).slice(5) !== String(row.date).slice(5)) continue;
+    if (Number(row.installments || 1) > 1) {
+      const startMonth = expense.installmentStartMonth || String(expense.date).slice(0, 7);
+      const expected = Number(expense.installmentStartNumber || 1) +
+        monthIndex(importedDestination.month) - monthIndex(startMonth);
+      if (expected !== Number(row.installmentNumber || 1)) continue;
+    }
+    consumed.add(expense.id);
+    if (inTrash) return "Na lixeira — não será duplicada";
+    return centsDiff === 0 && String(expense.date) === String(row.date)
+      ? "Já acompanhada — não será duplicada"
+      : "Possível duplicada — confira antes de importar";
+  }
+  return null;
+}
+
+function importedChargesAlreadyListed() {
+  const charges = Number(importedInvoiceSummary?.chargesTotal || 0);
+  if (!charges) return 0;
+  const listed = importedRows
+    .filter(row => /juros|multa|iof|encargos/i.test(row.description))
+    .reduce((sum, row) => sum + Math.round(Number(row.amount) * 100), 0) / 100;
+  return Math.min(charges, listed);
+}
+
 function renderImportedRows() {
   const container = $("#import-list");
-  $("#import-selected").disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
+  const destinationCard = cards.find(card => card.id === importedDestination?.cardId);
+  const destinationLabel = importedDestination
+    ? `${destinationCard ? `${destinationCard.name} • ${destinationCard.digits}` : "cartão selecionado"} · fatura de ${new Date(`${importedDestination.month}-15T12:00:00`).toLocaleDateString("pt-BR", { month: "long", year: "numeric" })}`
+    : "";
+  $("#import-selected").disabled = !importedRows.some(row => row.checked) || !importedDestination?.cardId;
+  $("#import-selected").textContent = importedDestination
+    ? `Importar para ${destinationLabel}` : "Importar selecionadas";
   if (!importedRows.length && !importedCredits.length && !importedPayments.length) {
     container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>';
     return;
@@ -1816,20 +1953,37 @@ function renderImportedRows() {
     sum + (row.checked ? Math.round(Number(row.amount) * 100) : 0), 0
   ) / 100;
   const summary = importedInvoiceSummary || {};
+  const chargesListed = importedChargesAlreadyListed();
+  const chargesToLaunch = Math.max(0,
+    Math.round((Number(summary.chargesTotal || 0) - chargesListed) * 100)) / 100;
+  const effectiveCharges = importedChargesChecked && chargesToLaunch > 0
+    ? chargesToLaunch : 0;
   const reconciliation = reconcileInvoice(
-    { ...summary, credits: importedCredits },
+    { ...summary, credits: importedCredits, chargesTotal: effectiveCharges },
     selectedTotal,
     importedInvoiceTotalOverride
   );
   const formatDate = row => new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR");
-  const purchases = importedRows.map((row, index) => `
+  const kindSelect = (row, group, index) => `
+    <select data-kind-group="${group}" data-kind-index="${index}" aria-label="Tipo do lançamento">
+      <option value="debit" ${row.kind === "debit" ? "selected" : ""}>Compra</option>
+      <option value="credit" ${row.kind === "credit" ? "selected" : ""}>Crédito</option>
+      <option value="payment" ${row.kind === "payment" ? "selected" : ""}>Pagamento</option>
+      <option value="info">Excluir da prévia</option>
+    </select>`;
+  const consumed = new Set();
+  const purchases = importedRows.map((row, index) => {
+    const duplicate = importDuplicateStatus(row, consumed);
+    return `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois${duplicate ? ` · <span class="import-duplicate">${escapeHTML(duplicate)}</span>` : ""}</small>${kindSelect(row, "debit", index)}</div>
       <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
-    </div>`).join("");
-  const creditRows = [...importedCredits, ...importedPayments].map(row => `
+    </div>`;
+  }).join("");
+  const creditRows = [...importedCredits.map((row, index) => ({ row, group: "credit", index })),
+    ...importedPayments.map((row, index) => ({ row, group: "payment", index }))].map(({ row, group, index }) => `
     <div class="import-row import-credit-row"><span class="import-badge">${row.kind === "payment" ? "Pagamento" : "Crédito"}</span>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · fora da soma e da importação</small></div>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · fora da soma e da importação</small>${kindSelect(row, group, index)}</div>
       <div class="expense-amount"><strong>− ${money(row.amount)}</strong></div>
     </div>`).join("");
   const totalValue = reconciliation.invoiceTotal === null
@@ -1841,15 +1995,17 @@ function renderImportedRows() {
       ? '<div class="import-reconcile-status ok">✓ Fecha com o total da fatura.</div>'
       : `<div class="import-reconcile-status warn">Diferença de ${money(Math.abs(reconciliation.difference))} ${reconciliation.difference > 0 ? "a menos" : "a mais"} que o total da fatura. Confira os lançamentos antes de importar.</div>`;
   container.innerHTML = `
+    ${destinationLabel ? `<div class="import-reconcile-status ok">Destino congelado desta prévia: <strong>${escapeHTML(destinationLabel)}</strong>. Trocar o mês ou o cartão na tela não muda para onde ela será importada.</div>` : ""}
     <p class="import-section-title">Compras (${importedRows.length})</p>
     ${purchases || '<div class="empty">Nenhuma compra encontrada.</div>'}
     <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>
     ${creditRows ? `<p class="import-section-title">Créditos e pagamentos detectados</p>${creditRows}` : ""}
     <div class="import-reconcile">
       <p class="import-section-title">Conciliação com a fatura</p>
-      <div class="import-reconcile-row"><span>Compras selecionadas</span><strong>${money(reconciliation.debits)}</strong></div>
+      <div class="import-reconcile-row"><span>Compras selecionadas</span><strong>${money(selectedTotal)}</strong></div>
       ${reconciliation.credits ? `<div class="import-reconcile-row"><span>Créditos detectados</span><strong>− ${money(reconciliation.credits)}</strong></div>` : ""}
-      ${reconciliation.charges ? `<div class="import-reconcile-row"><span>Encargos da fatura</span><strong>+ ${money(reconciliation.charges)}</strong></div>` : ""}
+      ${chargesToLaunch > 0 ? `<label class="import-reconcile-row"><span><input type="checkbox" id="import-charges" ${importedChargesChecked ? "checked" : ""} /> Lançar encargos da fatura</span><strong>+ ${money(chargesToLaunch)}</strong></label>` : ""}
+      ${chargesListed > 0 ? `<div class="import-reconcile-row"><span>Encargos já nas linhas acima</span><strong>${money(chargesListed)}</strong></div>` : ""}
       ${reconciliation.previousNet ? `<div class="import-reconcile-row"><span>Saldo anterior − pagamentos</span><strong>${reconciliation.previousNet < 0 ? "− " : "+ "}${money(Math.abs(reconciliation.previousNet))}</strong></div>` : ""}
       <div class="import-reconcile-row"><span>Total calculado</span><strong>${money(reconciliation.calculated)}</strong></div>
       <label class="import-reconcile-total">Total da fatura (R$)
@@ -1861,6 +2017,22 @@ function renderImportedRows() {
     importedRows[Number(input.dataset.row)].checked = input.checked;
     renderImportedRows();
   }));
+  container.querySelectorAll("[data-kind-group]").forEach(select => select.addEventListener("change", () => {
+    const group = select.dataset.kindGroup;
+    const index = Number(select.dataset.kindIndex);
+    const source = group === "debit" ? importedRows : group === "credit" ? importedCredits : importedPayments;
+    const [row] = source.splice(index, 1);
+    if (!row) return;
+    row.kind = select.value;
+    if (select.value === "debit") { row.checked = true; importedRows.push(row); }
+    else if (select.value === "credit") importedCredits.push(row);
+    else if (select.value === "payment") importedPayments.push(row);
+    renderImportedRows();
+  }));
+  container.querySelector("#import-charges")?.addEventListener("change", event => {
+    importedChargesChecked = event.target.checked;
+    renderImportedRows();
+  });
   container.querySelector("#import-invoice-total")?.addEventListener("change", event => {
     const value = parseAmount(event.target.value);
     importedInvoiceTotalOverride = value > 0 ? value : null;
@@ -1868,15 +2040,26 @@ function renderImportedRows() {
   });
 }
 
-$("#import-card").addEventListener("change", renderImportedRows);
+$("#import-card").addEventListener("change", () => {
+  // Antes de escolher o arquivo, o seletor define o destino; depois da
+  // prévia gerada, o destino fica congelado e o seletor volta a ele.
+  if (importedDestination) $("#import-card").value = importedDestination.cardId;
+  renderImportedRows();
+});
 
 $("#invoice-file").addEventListener("change", async event => {
   const file = event.target.files?.[0];
   if (!file) return;
+  if (activeUser?.role !== "admin") {
+    alert("Somente o administrador pode importar faturas.");
+    event.target.value = "";
+    return;
+  }
+  const destination = { cardId: $("#import-card").value, month: billMonth };
   $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
     let invoice;
-    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) invoice = parseInvoiceCSV(await file.text(), billMonth);
+    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) invoice = parseInvoiceCSV(await file.text(), destination.month);
     else {
       const pdfjsLib = await import("/vendor/pdfjs/pdf.min.mjs");
       pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
@@ -1900,7 +2083,7 @@ $("#invoice-file").addEventListener("change", async event => {
         }
         if (line) lines.push(line);
       }
-      invoice = parseInvoicePdf(lines, billMonth);
+      invoice = parseInvoicePdf(lines, destination.month);
       await loadingTask.destroy();
     }
     importedRows = invoice.debits;
@@ -1908,14 +2091,12 @@ $("#invoice-file").addEventListener("change", async event => {
     importedPayments = invoice.payments;
     importedInvoiceSummary = invoice;
     importedInvoiceTotalOverride = null;
+    importedDestination = destination;
+    importedChargesChecked = true;
     $("#file-name").textContent = file.name;
     renderImportedRows();
   } catch (error) {
-    importedRows = [];
-    importedCredits = [];
-    importedPayments = [];
-    importedInvoiceSummary = null;
-    importedInvoiceTotalOverride = null;
+    clearImportPreview();
     $("#file-name").textContent = file.name;
     $("#import-list").innerHTML = `<div class="empty">Não foi possível ler: ${escapeHTML(error.message)}</div>`;
     $("#import-selected").disabled = true;
@@ -1926,24 +2107,37 @@ $("#import-selected").addEventListener("click", async () => {
   if (importingExpenses) return;
   const selected = importedRows.filter(row => row.checked);
   if (!selected.length) return;
-  importingExpenses = true;
   const button = $("#import-selected");
-  if (!$("#import-card").value) { alert("Selecione o cartão desta fatura."); return; }
+  if (!importedDestination?.cardId) { alert("Selecione o cartão desta fatura e envie o arquivo de novo."); return; }
+  importingExpenses = true;
   button.disabled = true;
   button.setAttribute("aria-busy", "true");
   button.textContent = "Importando…";
   $("#import-loading").hidden = false;
   try {
+    const chargesToLaunch = importedChargesChecked
+      ? Math.max(0, Math.round((Number(importedInvoiceSummary?.chargesTotal || 0) -
+          importedChargesAlreadyListed()) * 100)) / 100
+      : 0;
+    const rowsToImport = chargesToLaunch > 0
+      ? [...selected, {
+          description: "ENCARGOS DA FATURA",
+          amount: chargesToLaunch,
+          date: `${importedDestination.month}-01`,
+          installments: 1,
+          installmentNumber: 1
+        }]
+      : selected;
     const requestBody = {
-      cardId: $("#import-card").value,
-      expenses: selected.map(row => ({
+      cardId: importedDestination.cardId,
+      expenses: rowsToImport.map(row => ({
         description: row.description,
         amount: row.amount,
         date: row.date,
         installments: row.installments || 1,
         amountIsInstallment: true,
         installmentNumber: row.installmentNumber || 1,
-        installmentStartMonth: billMonth
+        installmentStartMonth: importedDestination.month
       }))
     };
     const result = await api("/api/expenses/import", {
@@ -1952,18 +2146,13 @@ $("#import-selected").addEventListener("click", async () => {
       body: JSON.stringify(requestBody)
     });
     clearIdempotencyKey(button);
-    importedRows = [];
-    importedCredits = [];
-    importedPayments = [];
-    importedInvoiceSummary = null;
-    importedInvoiceTotalOverride = null;
-    $("#invoice-file").value = "";
-    $("#file-name").textContent = result.alreadyTracked
-      ? `${result.imported} compras novas; ${result.alreadyTracked} parcelas já acompanhadas.`
-      : "Compras importadas.";
-    $("#import-list").innerHTML = result.alreadyTracked
-      ? `<div class="empty">${result.imported ? `${result.imported} novas compras foram registradas. ` : ""}${result.alreadyTracked} parcelas já estão registradas e continuam na sequência existente.</div>`
-      : '<div class="empty">Importação concluída.</div>';
+    clearImportPreview();
+    const trackedNote = result.alreadyTracked
+      ? ` ${result.alreadyTracked} já acompanhadas${result.inTrash ? ` (${result.inTrash} na lixeira)` : ""}${result.nearDuplicates ? `, ${result.nearDuplicates} quase-duplicadas conferidas` : ""}.`
+      : "";
+    $("#file-name").textContent = `${result.imported} compras novas.${trackedNote}`;
+    $("#import-list").innerHTML =
+      `<div class="empty">Importação concluída.${trackedNote}</div>`;
     await refreshSession();
     showToast(result.imported
       ? "Fatura importada. Agora marque as suas compras em Compras."
@@ -1975,7 +2164,7 @@ $("#import-selected").addEventListener("click", async () => {
     $("#import-loading").hidden = true;
     button.removeAttribute("aria-busy");
     button.textContent = "Importar selecionadas";
-    button.disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
+    button.disabled = !importedRows.some(row => row.checked) || !importedDestination?.cardId;
   }
 });
 

@@ -114,7 +114,10 @@ const cleanupExpiredData = async () => {
   const now = new Date().toISOString();
   await db.run("DELETE FROM sessions WHERE expires_at <= ?", [now]);
   await db.run("DELETE FROM password_reset_tokens WHERE expires_at <= ?", [now]);
-  await db.run("DELETE FROM family_invitations WHERE expires_at <= ? AND used_by IS NULL", [now]);
+  await db.run("DELETE FROM family_invitations WHERE expires_at <= ? AND used_at IS NULL", [now]);
+  await db.run("DELETE FROM idempotency_keys WHERE created_at <= ?", [
+    new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+  ]);
   for (const limiter of rateLimiters) limiter.cleanup();
 };
 cleanupExpiredData();
@@ -590,7 +593,7 @@ app.post("/api/auth/signup", async (req, res) => {
   const inviteHash = hashToken(inviteCode);
   // Checagem rápida antes do hash caro; a transação abaixo revalida tudo.
   const existingInvite = await db.get("SELECT * FROM family_invitations WHERE code = ?", [inviteHash]);
-  if (!existingInvite || existingInvite.used_by || new Date(existingInvite.expires_at) <= new Date()) {
+  if (!existingInvite || existingInvite.used_at || new Date(existingInvite.expires_at) <= new Date()) {
     signupLimiter.record(req.ip);
     return res.status(400).json({ error: "Convite inválido ou expirado." });
   }
@@ -607,7 +610,7 @@ app.post("/api/auth/signup", async (req, res) => {
 
       const now = new Date().toISOString();
       const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [inviteHash]);
-      if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date()) {
+      if (!invitation || invitation.used_at || new Date(invitation.expires_at) <= new Date()) {
         return { error: "Convite inválido ou expirado.", status: 400 };
       }
       const familyId = invitation.family_id;
@@ -630,7 +633,7 @@ app.post("/api/auth/signup", async (req, res) => {
       ]);
 
       const claimed = await tx.run(
-        "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+        "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_at IS NULL AND expires_at > ?",
         [userId, now, inviteHash, now]
       );
       if (!claimed.changes) {
@@ -783,12 +786,12 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
 
     const invitation = await tx.get("SELECT * FROM family_invitations WHERE code = ?", [codeHash]);
     const now = new Date().toISOString();
-    if (!invitation || invitation.used_by || new Date(invitation.expires_at) <= new Date() || invitation.family_id === user.family_id) {
+    if (!invitation || invitation.used_at || new Date(invitation.expires_at) <= new Date() || invitation.family_id === user.family_id) {
       return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
     }
 
     const claimed = await tx.run(
-      "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL AND expires_at > ?",
+      "UPDATE family_invitations SET used_by = ?, used_at = ? WHERE code = ? AND used_at IS NULL AND expires_at > ?",
       [user.id, now, codeHash, now]
     );
     if (!claimed.changes) return { error: "Código inválido, expirado ou já utilizado.", status: 400 };
@@ -811,10 +814,21 @@ app.post("/api/profile/link-invitation", requireAuth, async (req, res) => {
       }
     }
 
+    const sourceCards = await tx.all("SELECT id FROM cards WHERE family_id = ?", [user.family_id]);
     await tx.run("UPDATE cards SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
     await tx.run("UPDATE expenses SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
     await tx.run("UPDATE budgets SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
+    // Pagamentos de fatura acompanham os cartões: sem isto, apagar a família
+    // antiga os apagaria em cascade e a fatura voltaria a parecer não paga.
+    await tx.run("UPDATE invoice_payments SET family_id = ? WHERE family_id = ?", [invitation.family_id, user.family_id]);
     await tx.run("DELETE FROM user_card_access WHERE user_id = ?", [user.id]);
+    if (invitation.role !== "admin") {
+      // Como admin da família antiga o acesso era implícito; como membro da
+      // nova, recria o acesso aos cartões que ele trouxe.
+      for (const card of sourceCards) {
+        await tx.run("INSERT INTO user_card_access (user_id, card_id) VALUES (?, ?)", [user.id, card.id]);
+      }
+    }
     await tx.run("UPDATE users SET family_id = ?, role = ? WHERE id = ?", [
       invitation.family_id,
       invitation.role === "admin" ? "admin" : "member",
@@ -846,14 +860,40 @@ app.post("/api/users", requireAuth, requireAdmin, async (req, res) => {
   });
 });
 
+app.get("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
+  const invitations = await db.all(`
+    SELECT invitations.id, invitations.role,
+           invitations.expires_at AS "expiresAt",
+           invitations.created_at AS "createdAt",
+           users.name AS "createdByName"
+    FROM family_invitations invitations
+    LEFT JOIN users ON users.id = invitations.created_by
+    WHERE invitations.family_id = ? AND invitations.used_at IS NULL
+      AND invitations.expires_at > ?
+    ORDER BY invitations.created_at DESC
+  `, [req.user.family_id, new Date().toISOString()]);
+  res.json({ invitations });
+});
+
+app.delete("/api/invitations/:id", requireAuth, requireAdmin, async (req, res) => {
+  const result = await db.run(
+    "DELETE FROM family_invitations WHERE id = ? AND family_id = ? AND used_at IS NULL",
+    [req.params.id, req.user.family_id]
+  );
+  if (!result.changes) return res.status(404).json({ error: "Convite ativo não encontrado." });
+  res.json({ ok: true });
+});
+
 app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
   const code = createOpaqueToken(16);
   const role = req.body.role === "admin" ? "admin" : "member";
   const now = new Date();
+  const invitationId = crypto.randomUUID();
   await db.run(`
-    INSERT INTO family_invitations (code, family_id, role, created_by, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO family_invitations (id, code, family_id, role, created_by, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `, [
+    invitationId,
     hashToken(code),
     req.user.family_id,
     role,
@@ -862,6 +902,7 @@ app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
     now.toISOString()
   ]);
   res.status(201).json({
+    id: invitationId,
     code,
     link: `${process.env.APP_URL || "http://localhost:3000"}?invite=${encodeURIComponent(code)}`,
     expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString()
@@ -871,7 +912,22 @@ app.post("/api/invitations", requireAuth, requireAdmin, async (req, res) => {
 app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
   const user = await db.get("SELECT * FROM users WHERE id = ? AND family_id = ?", [req.params.id, req.user.family_id]);
   if (!user) return res.status(404).json({ error: "Membro não encontrado." });
-  const role = req.body.role === "admin" ? "admin" : "member";
+  if (req.body.role !== undefined && !["admin", "member"].includes(req.body.role)) {
+    return res.status(400).json({ error: "Perfil inválido." });
+  }
+  // Ausência de role preserva o papel atual: editar só o nome nunca rebaixa.
+  const role = req.body.role === undefined ? user.role : req.body.role;
+  if (user.role === "admin" && role !== "admin") {
+    const admins = await db.get(
+      "SELECT COUNT(*) AS count FROM users WHERE family_id = ? AND role = 'admin'",
+      [req.user.family_id]
+    );
+    if (Number(admins?.count || 0) <= 1) {
+      return res.status(409).json({
+        error: "A família precisa de pelo menos um administrador. Promova outra pessoa antes de rebaixar esta."
+      });
+    }
+  }
   if (req.body.cardIds !== undefined && !Array.isArray(req.body.cardIds)) {
     return res.status(400).json({ error: "A lista de cartões é inválida." });
   }
@@ -897,15 +953,54 @@ app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
 app.delete("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
   if (req.params.id === req.user.id) return res.status(400).json({ error: "Você não pode remover a própria conta." });
   const member = await db.get(
-    "SELECT id FROM users WHERE id = ? AND family_id = ?",
+    "SELECT id, role FROM users WHERE id = ? AND family_id = ?",
     [req.params.id, req.user.family_id]
   );
   if (!member) return res.status(404).json({ error: "Membro não encontrado." });
+  if (member.role === "admin") {
+    const admins = await db.get(
+      "SELECT COUNT(*) AS count FROM users WHERE family_id = ? AND role = 'admin'",
+      [req.user.family_id]
+    );
+    if (Number(admins?.count || 0) <= 1) {
+      return res.status(409).json({
+        error: "A família precisa de pelo menos um administrador. Promova outra pessoa antes de remover esta."
+      });
+    }
+  }
+  // Excluir quem tem compras, orçamentos ou parte em divisão apagaria ou
+  // redistribuiria valores em silêncio. Bloqueia com orientação: o admin
+  // transfere/atribui os lançamentos antes, ou mantém o membro.
+  const usage = await db.get(`
+    SELECT
+      (SELECT COUNT(*) FROM expenses WHERE user_id = ? AND family_id = ?) AS owned,
+      (SELECT COUNT(*) FROM expense_shares shares
+         JOIN expenses ON expenses.id = shares.expense_id
+        WHERE shares.user_id = ? AND expenses.family_id = ?) AS shared,
+      (SELECT COUNT(*) FROM budgets WHERE user_id = ? AND family_id = ?) AS budgets
+  `, [member.id, req.user.family_id, member.id, req.user.family_id, member.id, req.user.family_id]);
+  if (Number(usage.owned) > 0 || Number(usage.shared) > 0 || Number(usage.budgets) > 0) {
+    return res.status(409).json({
+      error: "Este membro ainda tem compras, participação em divisões ou orçamentos. " +
+        "Transfira ou ajuste esses lançamentos antes de remover, para nenhum valor mudar de dono em silêncio.",
+      usage: {
+        ownedExpenses: Number(usage.owned),
+        splitParticipations: Number(usage.shared),
+        budgets: Number(usage.budgets)
+      }
+    });
+  }
   await db.transaction(async tx => {
-    // Quem entrou por convite fica referenciado nele; desvincula antes de
-    // apagar para a exclusão não falhar na chave estrangeira.
-    await tx.run("UPDATE family_invitations SET used_by = NULL WHERE used_by = ?", [member.id]);
+    // Convite usado nunca volta a valer: apaga o registro em vez de zerar
+    // used_by. Convites ativos criados pelo membro são revogados; convites
+    // usados criados por ele passam para o administrador que removeu.
+    await tx.run("DELETE FROM family_invitations WHERE used_by = ?", [member.id]);
+    await tx.run(
+      "DELETE FROM family_invitations WHERE created_by = ? AND used_at IS NULL",
+      [member.id]
+    );
     await tx.run("UPDATE family_invitations SET created_by = ? WHERE created_by = ?", [req.user.id, member.id]);
+    await tx.run("UPDATE expenses SET deleted_by = NULL WHERE deleted_by = ? AND family_id = ?", [member.id, req.user.family_id]);
     await tx.run("DELETE FROM users WHERE id = ?", [member.id]);
   });
   res.json({ ok: true });
@@ -1014,6 +1109,11 @@ const runIdempotentRequest = async (req, operation, payload, action) => {
   }
   const requestHash = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
   return db.transaction(async tx => {
+    // Resposta guardada expira em 24h: replay antigo não ressuscita compra
+    // excluída nem devolve valores que a permissão atual não enxerga.
+    await tx.run("DELETE FROM idempotency_keys WHERE created_at <= ?", [
+      new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+    ]);
     await tx.run(`
       INSERT INTO idempotency_keys (
         user_id, idempotency_key, operation, request_hash, response_status, response_body, created_at
@@ -1034,9 +1134,23 @@ const runIdempotentRequest = async (req, operation, payload, action) => {
       };
     }
     if (stored.responseBody !== null) {
+      const body = JSON.parse(stored.responseBody);
+      if (operation === "expense.create" && body?.id) {
+        const current = await getExpenseWithShares(tx, body.id, req.user);
+        if (!current) {
+          return {
+            status: 410,
+            body: { error: "Esta compra já foi excluída. Recarregue a tela para ver o estado atual." },
+            replayed: true
+          };
+        }
+        // Releitura com a permissão de agora: quem foi rebaixado não recebe
+        // de volta os valores dos outros participantes.
+        return { status: Number(stored.responseStatus), body: current, replayed: true };
+      }
       return {
         status: Number(stored.responseStatus),
-        body: JSON.parse(stored.responseBody),
+        body,
         replayed: true
       };
     }
@@ -1078,6 +1192,14 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   }
   if ((splitUserIds || splitShares) && req.body.userId && req.body.userId !== "__split_selected__") {
     return res.status(400).json({ error: "Compra dividida não tem um único responsável. Confira a divisão e tente de novo." });
+  }
+  if (req.user.role !== "admin") {
+    const participantIds = splitShares?.map(share => share.userId) || splitUserIds;
+    if (participantIds && !participantIds.includes(req.user.id)) {
+      return res.status(403).json({
+        error: "Você só pode dividir compras das quais participa. Inclua você na divisão ou peça ao administrador."
+      });
+    }
   }
   const userId = splitAmongCardMembers || splitUserIds || splitShares
     ? null
@@ -1146,7 +1268,57 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   res.status(response.status).json(response.body);
 });
 
-app.post("/api/expenses/import", requireAuth, async (req, res) => {
+
+// Dedupe da importação: compara a parcela importada com compras já
+// acompanhadas (importadas, manuais em andamento e até na lixeira), de forma
+// tolerante a acento/pontuação/sufixo e ao centavo da última parcela.
+// É multiconjunto: cada compra existente "cobre" no máximo uma linha do
+// lote, então duas compras idênticas legítimas não viram uma só.
+const normalizeImportDescription = value => String(value || "")
+  .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const importDescriptionsMatch = (a, b) => {
+  const left = normalizeImportDescription(a);
+  const right = normalizeImportDescription(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const leftTokens = left.split(" ");
+  const rightTokens = right.split(" ");
+  const [shorter, longer] = leftTokens.length <= rightTokens.length
+    ? [leftTokens, rightTokens] : [rightTokens, leftTokens];
+  // Sufixo de cidade/UF muda entre faturas: prefixo de tokens igual casa.
+  return shorter.length >= 2 && shorter.every((token, index) => longer[index] === token);
+};
+const monthIndex = month => Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7));
+const existingInstallmentCents = existing => {
+  const totalCents = Math.round(Number(existing.amount) * 100);
+  if (existing.amount_is_installment) return totalCents;
+  const count = Math.max(1, Number(existing.installments) || 1);
+  return Math.round(totalCents / count);
+};
+// Retorna "exact", "near" (quase-duplicata: centavo final ou ano da data) ou null.
+const matchImportedPurchase = (existing, purchase) => {
+  if (Number(existing.installments) !== purchase.installments) return null;
+  if (!importDescriptionsMatch(existing.description, purchase.description)) return null;
+  const centsDiff = Math.abs(existingInstallmentCents(existing) - Math.round(purchase.amount * 100));
+  const isLastInstallment = purchase.installmentNumber === purchase.installments;
+  if (centsDiff > 0 && !(isLastInstallment && centsDiff <= 1)) return null;
+  const sameDayMonth = String(existing.purchase_date).slice(5) === purchase.date.slice(5);
+  const sameDate = String(existing.purchase_date) === purchase.date;
+  if (!sameDayMonth) return null;
+  if (purchase.installments > 1 || purchase.amountIsInstallment) {
+    const existingStartMonth = existing.installment_start_month ||
+      String(existing.purchase_date).slice(0, 7);
+    const existingStartNumber = Number(existing.installment_start_number || 1);
+    const expectedNumber = existingStartNumber +
+      monthIndex(purchase.installmentStartMonth) - monthIndex(existingStartMonth);
+    if (expectedNumber !== purchase.installmentNumber) return null;
+    if (expectedNumber < 1 || expectedNumber > purchase.installments) return null;
+  }
+  return sameDate && centsDiff === 0 ? "exact" : "near";
+};
+
+app.post("/api/expenses/import", requireAuth, requireAdmin, async (req, res) => {
   const cardId = String(req.body.cardId || "");
   const rows = req.body.expenses;
   if (!Array.isArray(rows) || rows.length === 0) {
@@ -1176,6 +1348,7 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     !/^\d{4}-\d{2}-\d{2}$/.test(purchase.date) ||
     !Number.isInteger(purchase.installments) ||
     purchase.installments < 1 ||
+    purchase.installments > MAX_INSTALLMENTS ||
     (purchase.amountIsInstallment && (
       !Number.isInteger(purchase.installmentNumber) ||
       purchase.installmentNumber < 1 ||
@@ -1189,37 +1362,34 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
   const response = await runIdempotentRequest(req, "expense.import", { cardId, purchases }, async tx => {
     let importedCount = 0;
     let alreadyTrackedCount = 0;
+    let nearDuplicateCount = 0;
+    let inTrashCount = 0;
     const createdAt = new Date().toISOString();
+    // Fotografia anterior ao lote: linhas novas não casam entre si, e cada
+    // compra existente cobre uma única linha (multiconjunto).
+    const existingRows = await tx.all(`
+      SELECT id, description, amount, purchase_date, installments,
+             amount_is_installment, installment_start_month,
+             installment_start_number, deleted_at
+      FROM expenses
+      WHERE family_id = ? AND card_id = ?
+    `, [req.user.family_id, cardId]);
+    const consumed = new Set();
     for (const purchase of purchases) {
-      if (purchase.amountIsInstallment) {
-        const existingRows = await tx.all(`
-          SELECT description, amount, purchase_date, installments,
-                 installment_start_month, installment_start_number
-          FROM expenses
-          WHERE family_id = ? AND card_id = ? AND deleted_at IS NULL AND amount_is_installment = TRUE
-            AND amount = ? AND purchase_date = ? AND installments = ?
-        `, [
-          req.user.family_id, cardId, purchase.amount, purchase.date, purchase.installments
-        ]);
-        const descriptionKey = purchase.description.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-        const isAlreadyTracked = existingRows.some(existing => {
-          const existingDescriptionKey = existing.description.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-          if (existingDescriptionKey !== descriptionKey || !existing.installment_start_month) return false;
-          const startIndex = Number(existing.installment_start_month.slice(0, 4)) * 12
-            + Number(existing.installment_start_month.slice(5, 7));
-          const importIndex = Number(purchase.installmentStartMonth.slice(0, 4)) * 12
-            + Number(purchase.installmentStartMonth.slice(5, 7));
-          const expectedNumber = Number(existing.installment_start_number) + importIndex - startIndex;
-          return importIndex >= startIndex &&
-            expectedNumber <= Number(existing.installments) &&
-            purchase.installmentNumber === expectedNumber;
-        });
-        if (isAlreadyTracked) {
-          alreadyTrackedCount++;
-          continue;
-        }
+      let match = null;
+      let matchKind = null;
+      for (const kind of ["exact", "near"]) {
+        match = existingRows.find(existing =>
+          !consumed.has(existing.id) && matchImportedPurchase(existing, purchase) === kind);
+        if (match) { matchKind = kind; break; }
       }
-
+      if (match) {
+        consumed.add(match.id);
+        alreadyTrackedCount++;
+        if (matchKind === "near") nearDuplicateCount++;
+        if (match.deleted_at) inTrashCount++;
+        continue;
+      }
       const id = crypto.randomUUID();
       await tx.run(`
         INSERT INTO expenses (
@@ -1237,7 +1407,12 @@ app.post("/api/expenses/import", requireAuth, async (req, res) => {
     }
     return {
       status: 201,
-      body: { imported: importedCount, alreadyTracked: alreadyTrackedCount }
+      body: {
+        imported: importedCount,
+        alreadyTracked: alreadyTrackedCount,
+        nearDuplicates: nearDuplicateCount,
+        inTrash: inTrashCount
+      }
     };
   });
   res.set("Idempotency-Replayed", String(response.replayed));

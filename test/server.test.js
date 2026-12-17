@@ -324,7 +324,7 @@ test("invoice imports are unassigned and saved as a single transaction", async (
     body: JSON.stringify(importBody)
   });
   assert.equal(response.status, 201);
-  assert.deepEqual(await response.json(), { imported: 2, alreadyTracked: 0 });
+  assert.deepEqual(await response.json(), { imported: 2, alreadyTracked: 0, nearDuplicates: 0, inTrash: 0 });
   const replay = await fetch(`${baseUrl}/api/expenses/import`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": importKey },
@@ -332,7 +332,7 @@ test("invoice imports are unassigned and saved as a single transaction", async (
   });
   assert.equal(replay.status, 201);
   assert.equal(replay.headers.get("Idempotency-Replayed"), "true");
-  assert.deepEqual(await replay.json(), { imported: 2, alreadyTracked: 0 });
+  assert.deepEqual(await replay.json(), { imported: 2, alreadyTracked: 0, nearDuplicates: 0, inTrash: 0 });
   const imported = await db.get(`
     SELECT id, user_id, card_id, amount, installments, amount_is_installment,
            installment_start_month, installment_start_number
@@ -369,7 +369,7 @@ test("invoice imports are unassigned and saved as a single transaction", async (
     })
   });
   assert.equal(nextStatement.status, 201);
-  assert.deepEqual(await nextStatement.json(), { imported: 0, alreadyTracked: 1 });
+  assert.deepEqual(await nextStatement.json(), { imported: 0, alreadyTracked: 1, nearDuplicates: 0, inTrash: 0 });
   assert.equal(await db.get("SELECT COUNT(*) AS count FROM expenses WHERE description = ?", [
     `Compra importada ${process.pid}`
   ]).then(row => row.count), 1);
@@ -1188,7 +1188,7 @@ test("a standalone account can link by code and transfer its family data", async
   // nome do cartão); nenhum cartão é liberado automaticamente.
   assert.deepEqual(body.expenses.map(expense => [expense.description, expense.cardName]),
     [["Compra antes do vínculo", "Cartão pessoal"]]);
-  assert.deepEqual(body.cards, []);
+    assert.deepEqual(body.cards.map(card => card.id), [`card-link-${process.pid}`]);
   assert.ok(body.categories.some(category => category.name === "Alimentação"));
   const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(result => result.json());
   assert.ok(adminSession.expenses.some(expense => expense.description === "Compra antes do vínculo"));
@@ -1748,4 +1748,218 @@ test("equal split by participant list keeps working", async () => {
   const expense = await created.json();
   assert.deepEqual(
     expense.shares.map(share => share.amount).sort((a, b) => a - b), [50, 50]);
+});
+
+test("used invitation never becomes valid again and active invitations can be revoked", async () => {
+  const created = await fetch(`${baseUrl}/api/invitations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "admin" })
+  });
+  assert.equal(created.status, 201);
+  const invitation = await created.json();
+  const signup = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Admin Temporário",
+      email: `admin-temp-${process.pid}@familia.com`,
+      password: "senha-admin-temp",
+      inviteCode: invitation.code
+    })
+  });
+  assert.equal(signup.status, 201);
+  const tempUser = (await signup.json()).user;
+  const removed = await fetch(`${baseUrl}/api/users/${tempUser.id}`, {
+    method: "DELETE", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: "{}"
+  });
+  assert.equal(removed.status, 200);
+  const reuse = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Invasor",
+      email: `invasor-${process.pid}@familia.com`,
+      password: "senha-invasor",
+      inviteCode: invitation.code
+    })
+  });
+  assert.equal(reuse.status, 400);
+
+  const active = await fetch(`${baseUrl}/api/invitations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ role: "member" })
+  }).then(r => r.json());
+  const listed = await fetch(`${baseUrl}/api/invitations`, { headers: { Cookie: cookie } })
+    .then(r => r.json());
+  assert.ok(listed.invitations.some(item => item.id === active.id));
+  const revoked = await fetch(`${baseUrl}/api/invitations/${active.id}`, {
+    method: "DELETE", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: "{}"
+  });
+  assert.equal(revoked.status, 200);
+  const revokedSignup = await fetch(`${baseUrl}/api/auth/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: "Revogado",
+      email: `revogado-${process.pid}@familia.com`,
+      password: "senha-revogado",
+      inviteCode: active.code
+    })
+  });
+  assert.equal(revokedSignup.status, 400);
+});
+
+test("patch without role preserves admin and last admin cannot be demoted", async () => {
+  const renamed = await fetch(`${baseUrl}/api/users/user-voce`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ name: "Você" })
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal((await renamed.json()).role, "admin");
+  const admins = await db.all(
+    "SELECT id FROM users WHERE family_id = 'family-demo' AND role = 'admin'");
+  if (admins.length === 1) {
+    const demoted = await fetch(`${baseUrl}/api/users/user-voce`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ role: "member" })
+    });
+    assert.equal(demoted.status, 409);
+  }
+});
+
+test("deleting a member with purchases or split shares is blocked with guidance", async () => {
+  const response = await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "DELETE", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: "{}"
+  });
+  assert.equal(response.status, 409);
+  const body = await response.json();
+  assert.ok(body.usage.ownedExpenses + body.usage.splitParticipations > 0);
+  assert.ok(await db.get("SELECT id FROM users WHERE id = 'user-ana'"));
+});
+
+test("member cannot split only among others nor import invoices", async () => {
+  const split = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", Cookie: memberCookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "Divisão de terceiros",
+      amount: 100,
+      date: "2026-12-10",
+      userId: "__split_selected__",
+      cardId: "card-nubank",
+      installments: 1,
+      splitUserIds: ["user-voce", "user-carlos"]
+    })
+  });
+  assert.equal(split.status, 403);
+  const imported = await fetch(`${baseUrl}/api/expenses/import`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", Cookie: memberCookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      cardId: "card-nubank",
+      expenses: [{ description: "Importação de membro", amount: 10, date: "2026-12-10", installments: 1 }]
+    })
+  });
+  assert.equal(imported.status, 403);
+});
+
+test("import dedupe is a tolerant multiset including manual and trashed purchases", async () => {
+  const cardId = `card-dedupe-${process.pid}`;
+  await db.run("INSERT INTO cards (id, family_id, name, digits, created_at) VALUES (?, 'family-demo', 'Dedupe', '7777', ?)",
+    [cardId, new Date().toISOString()]);
+  const importRows = async expenses => {
+    const response = await fetch(`${baseUrl}/api/expenses/import`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json", Cookie: cookie,
+        "Idempotency-Key": randomUUID()
+      },
+      body: JSON.stringify({ cardId, expenses })
+    });
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const ride = {
+    description: "UBER *TRIP SAO PAULO", amount: 25, date: "2026-12-10",
+    installments: 1, amountIsInstallment: true, installmentNumber: 1,
+    installmentStartMonth: "2026-12"
+  };
+  // Duas corridas idênticas legítimas no mesmo lote: as duas entram.
+  assert.deepEqual(await importRows([ride, ride]),
+    { imported: 2, alreadyTracked: 0, nearDuplicates: 0, inTrash: 0 });
+  // Reimportar as mesmas duas: nenhuma duplica.
+  assert.deepEqual(await importRows([ride, ride]),
+    { imported: 0, alreadyTracked: 2, nearDuplicates: 0, inTrash: 0 });
+
+  // Compra manual em andamento é reconhecida pela parcela importada.
+  await db.run(`
+    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id,
+      installments, amount_is_installment, installment_start_month, installment_start_number,
+      status, created_at)
+    VALUES (?, 'family-demo', 'SHOPPING DA MU', 191.72, '2026-09-26', NULL, ?,
+      4, FALSE, '2026-12', 3, 'planned', ?)
+  `, [randomUUID(), cardId, new Date().toISOString()]);
+  assert.deepEqual(await importRows([{
+    description: "SHOPPING DA MU RIO DE JANEIR", amount: 47.93, date: "2026-09-26",
+    installments: 4, amountIsInstallment: true, installmentNumber: 3,
+    installmentStartMonth: "2026-12"
+  }]), { imported: 0, alreadyTracked: 1, nearDuplicates: 0, inTrash: 0 });
+
+  // Última parcela com centavo diferente e compra na lixeira não duplicam.
+  const trashedId = randomUUID();
+  await db.run(`
+    INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id,
+      installments, amount_is_installment, installment_start_month, installment_start_number,
+      status, created_at, deleted_at, deleted_by)
+    VALUES (?, 'family-demo', 'LOJA FINAL', 33.33, '2026-10-10', NULL, ?,
+      3, TRUE, '2026-10', 1, 'planned', ?, ?, 'user-voce')
+  `, [trashedId, cardId, new Date().toISOString(), new Date().toISOString()]);
+  assert.deepEqual(await importRows([{
+    description: "LOJA FINAL", amount: 33.34, date: "2026-10-10",
+    installments: 3, amountIsInstallment: true, installmentNumber: 3,
+    installmentStartMonth: "2026-12"
+  }]), { imported: 0, alreadyTracked: 1, nearDuplicates: 1, inTrash: 1 });
+});
+
+test("idempotent replay is sanitized by current permission and expires", async () => {
+  const key = randomUUID();
+  const body = {
+    description: "Replay dividido",
+    amount: 100,
+    date: "2026-12-10",
+    userId: "__split_selected__",
+    cardId: "card-nubank",
+    installments: 1,
+    splitUserIds: ["user-voce", "user-ana"]
+  };
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": key },
+    body: JSON.stringify(body)
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.equal(expense.shares.length, 2);
+  await db.run(
+    "UPDATE idempotency_keys SET created_at = ? WHERE user_id = 'user-voce' AND idempotency_key = ?",
+    [new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(), key]
+  );
+  const replayAfterExpiry = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": key },
+    body: JSON.stringify(body)
+  });
+  assert.equal(replayAfterExpiry.status, 201);
+  assert.equal(replayAfterExpiry.headers.get("Idempotency-Replayed"), "false");
+  assert.notEqual((await replayAfterExpiry.json()).id, expense.id);
 });
