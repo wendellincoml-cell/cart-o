@@ -162,3 +162,27 @@ test("CSV credits, payments and total row are classified apart from purchases", 
   assert.equal(invoice.invoiceTotal, 60);
   assert.equal(reconcileInvoice(invoice, 100).matches, true);
 });
+
+test("manual purchase already in progress lands only on the remaining invoices", () => {
+  const expense = {
+    amount: 191.72,
+    date: "2026-09-26",
+    installments: 4,
+    amountIsInstallment: false,
+    installmentStartMonth: "2026-12",
+    installmentStartNumber: 3
+  };
+  assert.equal(installmentForMonth(expense, "2026-10"), null);
+  assert.equal(installmentForMonth(expense, "2026-11"), null);
+  assert.deepEqual(installmentForMonth(expense, "2026-12"), {
+    number: 3,
+    count: 4,
+    amount: 47.93
+  });
+  assert.deepEqual(installmentForMonth(expense, "2027-01"), {
+    number: 4,
+    count: 4,
+    amount: 47.93
+  });
+  assert.equal(installmentForMonth(expense, "2027-02"), null);
+});

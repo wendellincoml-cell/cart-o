@@ -1564,3 +1564,188 @@ test("member deletes and restores own purchase; permanent delete only from trash
   assert.equal(permanent.status, 200);
   assert.equal(await db.get("SELECT id FROM expenses WHERE id = ?", [expense.id]), undefined);
 });
+
+test("manual installment purchase can start mid-plan without past invoices", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "SHOPPING DA MU teste",
+      amount: 191.72,
+      date: "2026-09-26",
+      userId: null,
+      cardId: session.cards[0].id,
+      installments: 4,
+      currentInstallment: 3,
+      installmentReferenceMonth: "2026-12"
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.equal(expense.installments, 4);
+  assert.equal(expense.installmentStartMonth, "2026-12");
+  assert.equal(expense.installmentStartNumber, 3);
+  assert.equal(expense.userId, null);
+
+  const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const stored = adminSession.expenses.find(item => item.id === expense.id);
+  assert.ok(stored);
+  const december = getMonthExpenseRows([stored], "2026-12");
+  assert.equal(december.length, 1);
+  assert.deepEqual(december[0].installment, { number: 3, count: 4, amount: 47.93 });
+  const january = getMonthExpenseRows([stored], "2027-01");
+  assert.deepEqual(january[0].installment, { number: 4, count: 4, amount: 47.93 });
+  assert.equal(getMonthExpenseRows([stored], "2026-10").length, 0);
+  assert.equal(getMonthExpenseRows([stored], "2026-11").length, 0);
+});
+
+test("installment plan validation rejects invalid counts and current installment", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const base = {
+    description: "Parcelamento inválido",
+    amount: 100,
+    date: "2026-12-10",
+    userId: session.user.id,
+    cardId: session.cards[0].id
+  };
+  for (const plan of [
+    { installments: 4, currentInstallment: 5, installmentReferenceMonth: "2026-12" },
+    { installments: 37, currentInstallment: 1, installmentReferenceMonth: "2026-12" },
+    { installments: 2.5, currentInstallment: 1, installmentReferenceMonth: "2026-12" },
+    { installments: 0, currentInstallment: 1, installmentReferenceMonth: "2026-12" },
+    { installments: 4, currentInstallment: 2, installmentReferenceMonth: "2026-13" }
+  ]) {
+    const response = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        "Idempotency-Key": randomUUID()
+      },
+      body: JSON.stringify({ ...base, ...plan })
+    });
+    assert.equal(response.status, 400, JSON.stringify(plan));
+  }
+});
+
+test("custom split amounts persist, follow installments and stay private", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "Compra dividida com valores livres",
+      amount: 300,
+      date: "2026-11-10",
+      userId: "__split_selected__",
+      cardId: "card-nubank",
+      installments: 3,
+      currentInstallment: 2,
+      installmentReferenceMonth: "2026-12",
+      splitShares: [
+        { userId: session.user.id, amount: 210 },
+        { userId: "user-ana", amount: 90 }
+      ]
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.deepEqual(
+    expense.shares.map(share => [share.userId, share.amount]).sort(),
+    [[session.user.id, 210], ["user-ana", 90]].sort()
+  );
+
+  const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const stored = adminSession.expenses.find(item => item.id === expense.id);
+  const december = getMonthExpenseRows([stored], "2026-12");
+  assert.deepEqual(december[0].installment, { number: 2, count: 3, amount: 100 });
+
+  // Membro vê só a própria parte: valor total dela e nenhuma linha de outro.
+  const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(r => r.json());
+  const memberView = memberSession.expenses.find(item => item.id === expense.id);
+  assert.ok(memberView);
+  assert.equal(memberView.amount, 90);
+  assert.equal(memberView.shares.length, 1);
+  assert.equal(memberView.shares[0].userId, "user-ana");
+  const memberDecember = getMonthExpenseRows([memberView], "2026-12");
+  assert.deepEqual(memberDecember[0].installment, { number: 2, count: 3, amount: 30 });
+
+  // Edição pelo admin troca os valores livres mantendo a soma.
+  const edited = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      userId: "__split_selected__",
+      splitShares: [
+        { userId: session.user.id, amount: 150 },
+        { userId: "user-ana", amount: 150 }
+      ]
+    })
+  });
+  assert.equal(edited.status, 200);
+  const editedExpense = await edited.json();
+  assert.deepEqual(
+    editedExpense.shares.map(share => share.amount).sort((a, b) => a - b), [150, 150]);
+});
+
+test("custom split sum must close with the purchase total", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  for (const splitShares of [
+    [{ userId: session.user.id, amount: 200 }, { userId: "user-ana", amount: 90 }],
+    [{ userId: session.user.id, amount: 300 }, { userId: "user-ana", amount: 0 }],
+    [{ userId: session.user.id, amount: 150 }, { userId: "user-fora-da-familia", amount: 150 }]
+  ]) {
+    const response = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        "Idempotency-Key": randomUUID()
+      },
+      body: JSON.stringify({
+        description: "Divisão que não fecha",
+        amount: 300,
+        date: "2026-12-10",
+        userId: "__split_selected__",
+        cardId: "card-nubank",
+        installments: 1,
+        splitShares
+      })
+    });
+    assert.equal(response.status, 400, JSON.stringify(splitShares));
+  }
+});
+
+test("equal split by participant list keeps working", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "Compra dividida igualmente",
+      amount: 100,
+      date: "2026-12-10",
+      userId: "__split_selected__",
+      cardId: "card-nubank",
+      installments: 1,
+      splitUserIds: [session.user.id, "user-ana"]
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.deepEqual(
+    expense.shares.map(share => share.amount).sort((a, b) => a - b), [50, 50]);
+});

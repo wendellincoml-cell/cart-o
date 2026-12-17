@@ -17,8 +17,14 @@
 /* "Dividido por": escolha de participantes no formulário de compra */
 .split-panel { border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 14px 0; }
 .split-panel legend { font-size: 12px; font-weight: 750; padding: 0 6px; }
-.split-participants { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 10px; }
-.split-participant { display: flex !important; align-items: center; gap: 10px; margin: 0 !important; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; min-height: 44px; }
+.split-participants { display: grid; gap: 8px; margin-bottom: 10px; }
+.split-participant { display: grid !important; grid-template-columns: 20px 1fr 118px; align-items: center; gap: 10px; margin: 0 !important; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; min-height: 44px; }
 .split-participant:has(input:checked) { background: #f1effa; border-color: #c9bff2; }
 .split-participant input[type="checkbox"] { width: 20px; height: 20px; flex: none; accent-color: var(--purple); margin: 0; }
+.split-participant .split-amount { padding: 8px; text-align: right; }
+.split-participant .split-amount:disabled { background: #f4f3ef; color: #aaa79d; }
+.split-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.split-actions .secondary { padding: 8px 12px; font-size: 12px; }
 .split-panel .field-hint { margin: 0; }
+.installment-grid { grid-template-columns: 1fr 1fr 1.3fr; }
+@media (max-width: 720px) { .installment-grid { grid-template-columns: 1fr 1fr; } .installment-grid label:last-child { grid-column: 1 / -1; } }

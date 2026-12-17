@@ -16,7 +16,7 @@ async function createExpense(page, description, ownerId = "user-ana", purchaseDa
   await page.locator('#expense-form [name="date"]').fill(purchaseDate);
   await page.locator('#expense-form [name="user"]').selectOption(ownerId);
   await page.locator('#expense-form [name="card"]').selectOption("card-nubank");
-  await page.locator('#expense-form [name="installments"]').selectOption("1");
+  await page.locator('#expense-form [name="installments"]').fill("1");
 }
 
 test("user and card charts navigate to filtered purchases and report exports to CSV", async ({ page }) => {
@@ -135,7 +135,7 @@ test("marking a card invoice paid records it and leaves future installments due"
   const invoiceMonth = "2035-02";
   await page.locator("#bill-month").fill(invoiceMonth);
   await createExpense(page, `Fatura paga ${Date.now()}`, "user-voce", `${invoiceMonth}-10`);
-  await page.locator('#expense-form [name="installments"]').selectOption("2");
+  await page.locator('#expense-form [name="installments"]').fill("2");
   await page.locator("#expense-submit").click();
   await expect(page.locator("#expense-modal")).not.toBeVisible();
   await expect(page.locator("#total-spend")).toHaveText("R$ 68,63");
