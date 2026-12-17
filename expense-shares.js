@@ -10,14 +10,37 @@ export function splitAmountEqually(amount, userIds) {
   }));
 }
 
+// A parte de cada participante numa parcela segue a proporção do valor
+// guardado em expense_shares (divisão igual ou valores livres por pessoa):
+// quem ficou com 70% do total paga 70% de cada parcela. O arredondamento em
+// centavos usa o maior resto, então as partes sempre somam a parcela exata.
+// Para o membro, a sessão só traz a própria parte e o valor da compra já é
+// essa parte — a proporção dele é 100% da parcela exibida, como antes.
 export function getInstallmentShares(expense, installment) {
   const shares = expense.shares || [];
   if (!shares.length) return [];
-  return splitAmountEqually(installment.amount, shares.map(share => share.userId))
-    .map(share => ({
-      ...shares.find(existing => existing.userId === share.userId),
-      amount: share.amount
-    }));
+  const shareCents = shares.map(share => Math.round(Number(share.amount) * 100));
+  const totalShareCents = shareCents.reduce((sum, cents) => sum + cents, 0);
+  if (totalShareCents <= 0) {
+    return splitAmountEqually(installment.amount, shares.map(share => share.userId))
+      .map(share => ({
+        ...shares.find(existing => existing.userId === share.userId),
+        amount: share.amount
+      }));
+  }
+  const installmentCents = Math.round(Number(installment.amount) * 100);
+  const exact = shareCents.map(cents => installmentCents * cents / totalShareCents);
+  const floored = exact.map(value => Math.floor(value));
+  let remainder = installmentCents - floored.reduce((sum, cents) => sum + cents, 0);
+  const byLargestRemainder = exact
+    .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (const { index } of byLargestRemainder) {
+    if (remainder <= 0) break;
+    floored[index] += 1;
+    remainder -= 1;
+  }
+  return shares.map((share, index) => ({ ...share, amount: floored[index] / 100 }));
 }
 
 export function getUserExpenseAmount(row, userId) {

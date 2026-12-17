@@ -408,8 +408,76 @@ const parseSplitUserIds = async (familyId, value) => {
   return { userIds: [...userIds].sort() };
 };
 
-const saveExpenseShares = async (tx, expenseId, amount, userIds) => {
-  const shares = splitAmountEqually(amount, userIds);
+// "Dividido por" com valores livres: cada participante tem o próprio valor
+// (do total da compra, ou da parcela quando o valor é o da fatura). A soma
+// precisa fechar com o valor da compra em centavos — sem isso, os totais por
+// pessoa não fechariam com a fatura.
+const parseSplitShares = async (familyId, value, totalAmount) => {
+  if (value === undefined) return { shares: null };
+  if (!Array.isArray(value) || value.length < 2 ||
+      value.some(share => !share || typeof share !== "object" || Array.isArray(share) ||
+        typeof share.userId !== "string" || !share.userId.trim())) {
+    return { error: "Escolha pelo menos duas pessoas e o valor de cada uma na divisão." };
+  }
+  const shares = value.map(share => ({
+    userId: share.userId.trim(),
+    amount: Number(share.amount)
+  }));
+  if (new Set(shares.map(share => share.userId)).size !== shares.length) {
+    return { error: "A divisão tem participantes repetidos. Confira a lista e tente de novo." };
+  }
+  const cents = shares.map(share => Math.round(share.amount * 100));
+  if (shares.some((share, index) =>
+    !Number.isFinite(share.amount) || share.amount <= 0 ||
+    Math.abs(share.amount * 100 - cents[index]) > 0.001)) {
+    return { error: "Cada participante da divisão precisa de um valor maior que zero." };
+  }
+  if (cents.reduce((sum, value) => sum + value, 0) !== Math.round(Number(totalAmount) * 100)) {
+    return { error: "A soma dos valores da divisão precisa fechar com o valor da compra." };
+  }
+  for (const share of shares) {
+    if (!await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [share.userId, familyId])) {
+      return { error: "Um dos participantes da divisão é inválido." };
+    }
+  }
+  return {
+    shares: shares
+      .map((share, index) => ({ userId: share.userId, amount: cents[index] / 100 }))
+      .sort((a, b) => a.userId.localeCompare(b.userId))
+  };
+};
+
+const MAX_INSTALLMENTS = 36;
+
+// Parcelamento livre: número de parcelas inteiro (1–36), parcela atual e o
+// mês da fatura em que ela cai — assim uma compra antiga já em andamento
+// (ex.: parcela 3/4 na fatura de dezembro) é lançada fiel à fatura, sem
+// criar lançamentos nos meses anteriores. Sem os campos novos, vale o
+// comportamento antigo: parcela 1 no mês da compra.
+const parseInstallmentPlan = (body, fallback) => {
+  const installments = body.installments === undefined
+    ? fallback.installments
+    : Number(body.installments);
+  const currentInstallment = body.currentInstallment === undefined
+    ? fallback.currentInstallment
+    : Number(body.currentInstallment);
+  const referenceMonth = body.installmentReferenceMonth === undefined
+    ? fallback.referenceMonth
+    : String(body.installmentReferenceMonth || "");
+  if (!Number.isInteger(installments) || installments < 1 || installments > MAX_INSTALLMENTS) {
+    return { error: `O número de parcelas precisa ser um inteiro entre 1 e ${MAX_INSTALLMENTS}.` };
+  }
+  if (!Number.isInteger(currentInstallment) || currentInstallment < 1 || currentInstallment > installments) {
+    return { error: "A parcela atual precisa estar entre 1 e o total de parcelas." };
+  }
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(referenceMonth)) {
+    return { error: "Informe o mês da fatura da parcela atual." };
+  }
+  return { installments, currentInstallment, referenceMonth };
+};
+
+const saveExpenseShares = async (tx, expenseId, amount, userIds, customShares = null) => {
+  const shares = customShares || splitAmountEqually(amount, userIds);
   await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expenseId]);
   for (const share of shares) {
     await tx.run(
@@ -426,7 +494,10 @@ const getExpenseWithShares = async (tx, expenseId, requester) => {
            expenses.purchase_date AS date, expenses.user_id AS "userId",
            expenses.card_id AS "cardId", cards.name AS "cardName",
            expenses.category_id AS "categoryId",
-           expenses.installments, expenses.status
+           expenses.installments, expenses.status,
+           expenses.amount_is_installment AS "amountIsInstallment",
+           expenses.installment_start_month AS "installmentStartMonth",
+           expenses.installment_start_number AS "installmentStartNumber"
     FROM expenses
     JOIN cards ON cards.id = expenses.card_id
     WHERE expenses.id = ? AND expenses.deleted_at IS NULL
@@ -993,16 +1064,22 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   const splitSelection = await parseSplitUserIds(req.user.family_id, req.body.splitUserIds);
   if (splitSelection.error) return res.status(400).json({ error: splitSelection.error });
   const splitUserIds = splitSelection.userIds;
-  if (splitAmongCardMembers && splitUserIds) {
+  const splitSharesSelection = await parseSplitShares(req.user.family_id, req.body.splitShares, amount);
+  if (splitSharesSelection.error) return res.status(400).json({ error: splitSharesSelection.error });
+  const splitShares = splitSharesSelection.shares;
+  if (splitAmongCardMembers && (splitUserIds || splitShares)) {
     return res.status(400).json({ error: "Escolha “Dividir para todos” ou os participantes do “Dividido por”, não os dois." });
   }
-  if (req.body.userId === "__split_selected__" && !splitUserIds) {
+  if (splitUserIds && splitShares) {
+    return res.status(400).json({ error: "Escolha a divisão igual ou os valores por participante, não os dois." });
+  }
+  if (req.body.userId === "__split_selected__" && !splitUserIds && !splitShares) {
     return res.status(400).json({ error: "Escolha quem participará da divisão." });
   }
-  if (splitUserIds && req.body.userId && req.body.userId !== "__split_selected__") {
+  if ((splitUserIds || splitShares) && req.body.userId && req.body.userId !== "__split_selected__") {
     return res.status(400).json({ error: "Compra dividida não tem um único responsável. Confira a divisão e tente de novo." });
   }
-  const userId = splitAmongCardMembers || splitUserIds
+  const userId = splitAmongCardMembers || splitUserIds || splitShares
     ? null
     : req.user.role === "admin"
       ? req.body.userId === undefined
@@ -1018,6 +1095,12 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
   if (userId && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) return res.status(400).json({ error: "Responsável inválido." });
   if (!await db.get("SELECT id FROM cards WHERE id = ? AND family_id = ?", [cardId, req.user.family_id])) return res.status(400).json({ error: "Cartão inválido." });
   if (!await hasCardAccess(req.user, cardId)) return res.status(403).json({ error: "Você não tem acesso a este cartão." });
+  const installmentPlan = parseInstallmentPlan(req.body, {
+    installments: 1,
+    currentInstallment: 1,
+    referenceMonth: date.slice(0, 7)
+  });
+  if (installmentPlan.error) return res.status(400).json({ error: installmentPlan.error });
   const expenseData = {
     description,
     amount,
@@ -1025,24 +1108,32 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
     userId,
     cardId,
     categoryId: req.body.categoryId || null,
-    installments: Number(req.body.installments) || 1,
+    installments: installmentPlan.installments,
+    installmentStartMonth: installmentPlan.installments > 1 ? installmentPlan.referenceMonth : null,
+    installmentStartNumber: installmentPlan.installments > 1 ? installmentPlan.currentInstallment : 1,
     status: req.body.status || "planned",
     splitAmongCardMembers,
-    splitUserIds
+    splitUserIds,
+    splitShares
   };
   const response = await runIdempotentRequest(req, "expense.create", expenseData, async tx => {
     const id = crypto.randomUUID();
     await tx.run(`
-      INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id, installments, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO expenses (id, family_id, description, amount, purchase_date, user_id, card_id, category_id,
+                            installments, amount_is_installment, installment_start_month, installment_start_number,
+                            status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?)
     `, [
       id, req.user.family_id, expenseData.description, expenseData.amount, expenseData.date,
       expenseData.userId, expenseData.cardId, expenseData.categoryId, expenseData.installments,
+      expenseData.installmentStartMonth, expenseData.installmentStartNumber,
       expenseData.status, new Date().toISOString()
     ]);
     if (expenseData.splitAmongCardMembers) {
       const authorizedUserIds = await getAuthorizedCardUserIds(tx, req.user.family_id, expenseData.cardId);
       await saveExpenseShares(tx, id, expenseData.amount, authorizedUserIds);
+    } else if (expenseData.splitShares) {
+      await saveExpenseShares(tx, id, expenseData.amount, null, expenseData.splitShares);
     } else if (expenseData.splitUserIds) {
       await saveExpenseShares(tx, id, expenseData.amount, expenseData.splitUserIds);
     }
@@ -1157,7 +1248,7 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   const expense = await db.get("SELECT * FROM expenses WHERE id = ? AND family_id = ? AND deleted_at IS NULL", [req.params.id, req.user.family_id]);
   if (!expense) return res.status(404).json({ error: "Compra não encontrada." });
   const currentShares = await db.all(
-    "SELECT user_id AS \"userId\" FROM expense_shares WHERE expense_id = ? ORDER BY user_id",
+    "SELECT user_id AS \"userId\", amount FROM expense_shares WHERE expense_id = ? ORDER BY user_id",
     [expense.id]
   );
   const currentlyShared = currentShares.length > 0;
@@ -1172,13 +1263,23 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
   const splitSelection = await parseSplitUserIds(req.user.family_id, req.body.splitUserIds);
   if (splitSelection.error) return res.status(400).json({ error: splitSelection.error });
   const splitUserIds = splitSelection.userIds;
-  if (splitAmongCardMembers && splitUserIds) {
+  const amount = req.body.amount === undefined ? expense.amount : Number(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ error: "Informe um valor maior que zero para a compra." });
+  }
+  const splitSharesSelection = await parseSplitShares(req.user.family_id, req.body.splitShares, amount);
+  if (splitSharesSelection.error) return res.status(400).json({ error: splitSharesSelection.error });
+  const splitShares = splitSharesSelection.shares;
+  if (splitAmongCardMembers && (splitUserIds || splitShares)) {
     return res.status(400).json({ error: "Escolha “Dividir para todos” ou os participantes do “Dividido por”, não os dois." });
   }
-  if (req.body.userId === "__split_selected__" && !splitUserIds) {
+  if (splitUserIds && splitShares) {
+    return res.status(400).json({ error: "Escolha a divisão igual ou os valores por participante, não os dois." });
+  }
+  if (req.body.userId === "__split_selected__" && !splitUserIds && !splitShares) {
     return res.status(400).json({ error: "Escolha quem participará da divisão." });
   }
-  if (splitUserIds && req.body.userId && req.body.userId !== "__split_selected__") {
+  if ((splitUserIds || splitShares) && req.body.userId && req.body.userId !== "__split_selected__") {
     return res.status(400).json({ error: "Compra dividida não tem um único responsável. Confira a divisão e tente de novo." });
   }
   if (req.user.role !== "admin") {
@@ -1193,7 +1294,10 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       // administrador.
       const changesDivision = splitAmongCardMembers ||
         (splitUserIds !== null &&
-          JSON.stringify(splitUserIds) !== JSON.stringify(currentShares.map(share => share.userId)));
+          JSON.stringify(splitUserIds) !== JSON.stringify(currentShares.map(share => share.userId))) ||
+        (splitShares !== null &&
+          JSON.stringify(splitShares.map(share => [share.userId, Math.round(share.amount * 100)])) !==
+            JSON.stringify(currentShares.map(share => [share.userId, Math.round(Number(share.amount) * 100)])));
       const changesSharedFields = changesDivision ||
         (req.body.description !== undefined && String(req.body.description).trim() !== expense.description) ||
         (req.body.amount !== undefined && Number(req.body.amount) !== Number(expense.amount)) ||
@@ -1201,6 +1305,10 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
         (req.body.cardId !== undefined && String(req.body.cardId) !== expense.card_id) ||
         (req.body.categoryId !== undefined && (req.body.categoryId || null) !== expense.category_id) ||
         (req.body.installments !== undefined && Number(req.body.installments) !== Number(expense.installments)) ||
+        (req.body.currentInstallment !== undefined &&
+          Number(req.body.currentInstallment) !== Number(expense.installment_start_number || 1)) ||
+        (req.body.installmentReferenceMonth !== undefined &&
+          String(req.body.installmentReferenceMonth || "") !== String(expense.installment_start_month || "")) ||
         (req.body.status !== undefined && req.body.status !== expense.status);
       if (changesSharedFields) {
         return res.status(403).json({ error: "Compra dividida: você pode selecionar só para você ou manter a divisão. Para editar os dados, peça ao administrador." });
@@ -1208,7 +1316,7 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
     }
   }
   const status = ["planned", "closed", "paid"].includes(req.body.status) ? req.body.status : expense.status;
-  const shouldBeShared = splitAmongCardMembers || splitUserIds !== null ||
+  const shouldBeShared = splitAmongCardMembers || splitUserIds !== null || splitShares !== null ||
     (currentlyShared && req.body.userId === undefined);
   const userId = shouldBeShared
     ? null
@@ -1216,11 +1324,32 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       ? req.body.userId === undefined ? expense.user_id : req.body.userId ? String(req.body.userId) : null
       : expense.user_id || req.user.id;
   const cardId = req.body.cardId ? String(req.body.cardId) : expense.card_id;
-  const amount = req.body.amount === undefined ? expense.amount : Number(req.body.amount);
   const description = req.body.description?.trim() || expense.description;
   const purchaseDate = req.body.date || expense.purchase_date;
   const categoryId = req.body.categoryId === undefined ? expense.category_id : req.body.categoryId || null;
-  const installments = req.body.installments === undefined ? expense.installments : Number(req.body.installments) || 1;
+  // Sem campos de parcelamento no pedido, o plano atual é preservado como
+  // está (inclusive compras importadas); com qualquer campo, valida o plano
+  // inteiro usando os valores atuais como base.
+  const touchesInstallments = req.body.installments !== undefined ||
+    req.body.currentInstallment !== undefined ||
+    req.body.installmentReferenceMonth !== undefined;
+  const installmentPlan = touchesInstallments
+    ? parseInstallmentPlan(req.body, {
+        installments: Number(expense.installments || 1),
+        currentInstallment: Number(expense.installment_start_number || 1),
+        referenceMonth: expense.installment_start_month || String(purchaseDate).slice(0, 7)
+      })
+    : {
+        installments: Number(expense.installments || 1),
+        currentInstallment: Number(expense.installment_start_number || 1),
+        referenceMonth: expense.installment_start_month || null
+      };
+  if (installmentPlan.error) return res.status(400).json({ error: installmentPlan.error });
+  const installments = installmentPlan.installments;
+  const installmentStartMonth = installments > 1 || expense.amount_is_installment
+    ? installmentPlan.referenceMonth
+    : null;
+  const installmentStartNumber = installments > 1 ? installmentPlan.currentInstallment : 1;
   if (userId !== null && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
     return res.status(400).json({ error: "Responsável inválido." });
   }
@@ -1236,18 +1365,48 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
     await tx.run(`
       UPDATE expenses
       SET description = ?, amount = ?, purchase_date = ?, user_id = ?, card_id = ?,
-          category_id = ?, installments = ?, status = ?
+          category_id = ?, installments = ?, installment_start_month = ?,
+          installment_start_number = ?, status = ?
       WHERE id = ?
-    `, [description, amount, purchaseDate, userId, cardId, categoryId, installments, status, expense.id]);
+    `, [description, amount, purchaseDate, userId, cardId, categoryId, installments,
+        installmentStartMonth, installmentStartNumber, status, expense.id]);
     if (shouldBeShared) {
-      // Participantes escolhidos valem como enviados; "Dividir para todos"
-      // reparte entre quem tem acesso ao cartão; sem pedido novo de divisão,
-      // os participantes atuais são mantidos (inclusive ao trocar de cartão).
-      const shareUserIds = splitUserIds ||
-        (splitAmongCardMembers
-          ? await getAuthorizedCardUserIds(tx, req.user.family_id, cardId)
-          : currentShares.map(share => share.userId));
-      await saveExpenseShares(tx, expense.id, amount, shareUserIds);
+      // Valores livres valem como enviados; participantes sem valores são
+      // divididos igualmente; "Dividir para todos" reparte entre quem tem
+      // acesso ao cartão; sem pedido novo de divisão, os valores atuais são
+      // mantidos (reescalados na mesma proporção se o valor da compra mudou),
+      // inclusive ao trocar de cartão.
+      if (splitShares) {
+        await saveExpenseShares(tx, expense.id, amount, null, splitShares);
+      } else if (splitUserIds || splitAmongCardMembers) {
+        const shareUserIds = splitUserIds ||
+          await getAuthorizedCardUserIds(tx, req.user.family_id, cardId);
+        await saveExpenseShares(tx, expense.id, amount, shareUserIds);
+      } else if (currentShares.every(share =>
+        Math.abs(Math.round(Number(share.amount) * 100) -
+          Math.round(Number(expense.amount) * 100) / currentShares.length) <= 1)) {
+        // Divisão igual continua igual quando só o valor muda; a proporção
+        // só é preservada em divisão com valores livres.
+        await saveExpenseShares(tx, expense.id, amount,
+          currentShares.map(share => share.userId));
+      } else {
+        const totalCents = Math.round(Number(amount) * 100);
+        const currentCents = currentShares.map(share => Math.round(Number(share.amount) * 100));
+        const currentTotal = currentCents.reduce((sum, cents) => sum + cents, 0);
+        const exact = currentCents.map(cents => currentTotal > 0 ? totalCents * cents / currentTotal : 0);
+        const scaled = exact.map(value => Math.floor(value));
+        let remainder = totalCents - scaled.reduce((sum, cents) => sum + cents, 0);
+        const byLargestRemainder = exact
+          .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+          .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+        for (const { index } of byLargestRemainder) {
+          if (remainder <= 0) break;
+          scaled[index] += 1;
+          remainder -= 1;
+        }
+        await saveExpenseShares(tx, expense.id, amount, null,
+          currentShares.map((share, index) => ({ userId: share.userId, amount: scaled[index] / 100 })));
+      }
     } else if (currentlyShared) {
       await tx.run("DELETE FROM expense_shares WHERE expense_id = ?", [expense.id]);
     }

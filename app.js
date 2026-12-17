@@ -288,14 +288,44 @@ function selectedSplitUserIds() {
     .map(input => input.value);
 }
 
-function renderSplitParticipants(selectedIds = []) {
+function selectedSplitShares() {
+  return [...document.querySelectorAll('#expense-split-participants input[name="splitUser"]:checked')]
+    .map(input => ({
+      userId: input.value,
+      amount: Number(document.querySelector(
+        `#expense-split-participants input[name="splitAmount"][data-user-id="${CSS.escape(input.value)}"]`
+      )?.value)
+    }));
+}
+
+function renderSplitParticipants(selectedIds = [], amountsByUserId = {}) {
   const selected = new Set(selectedIds);
   $("#expense-split-participants").innerHTML = familyMembers.map(member => `
     <label class="split-participant">
       <input type="checkbox" name="splitUser" value="${escapeHTML(member.id)}" ${selected.has(member.id) ? "checked" : ""} />
       <span>${escapeHTML(member.name)}${member.id === activeUser?.id ? " (você)" : ""}</span>
+      <input class="split-amount" name="splitAmount" data-user-id="${escapeHTML(member.id)}"
+        type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00"
+        aria-label="Valor de ${escapeHTML(member.name)} na divisão"
+        value="${amountsByUserId[member.id] ?? ""}" ${selected.has(member.id) ? "" : "disabled"} />
     </label>`).join("");
   updateExpenseSplitPanel();
+}
+
+// Atalho da divisão igual: reparte o valor da compra entre os participantes
+// marcados. Editar qualquer valor depois marca a divisão como personalizada
+// e ela deixa de ser recalculada sozinha.
+function fillEqualSplitAmounts() {
+  const participantIds = selectedSplitUserIds();
+  const amount = Number($('#expense-form [name="amount"]').value);
+  $("#expense-form").dataset.splitCustomized = "false";
+  if (participantIds.length < 2 || !Number.isFinite(amount) || amount <= 0) return;
+  for (const share of splitAmountEqually(amount, participantIds)) {
+    const input = document.querySelector(
+      `#expense-split-participants input[name="splitAmount"][data-user-id="${CSS.escape(share.userId)}"]`
+    );
+    if (input) input.value = share.amount.toFixed(2);
+  }
 }
 
 function updateExpenseSplitPanel() {
@@ -306,25 +336,29 @@ function updateExpenseSplitPanel() {
   const preview = $("#expense-split-preview");
   const participantIds = selectedSplitUserIds();
   if (participantIds.length < 2) {
-    preview.textContent = "Marque pelo menos duas pessoas para dividir a compra igualmente entre elas.";
+    preview.textContent = "Marque pelo menos duas pessoas para dividir a compra entre elas.";
     return;
   }
   const amount = Number($('#expense-form [name="amount"]').value);
   if (!Number.isFinite(amount) || amount <= 0) {
-    preview.textContent = `Divisão igual entre ${participantIds.length} pessoas. Informe o valor para ver quanto fica para cada um.`;
+    preview.textContent = `Divisão entre ${participantIds.length} pessoas. Informe o valor da compra para conferir a soma das partes.`;
     return;
   }
-  const nameById = new Map(familyMembers.map(member => [member.id, member.name]));
-  const sharesText = splitAmountEqually(amount, participantIds)
-    .map(share => `${nameById.get(share.userId) || "Membro"}: ${money(share.amount)}`)
-    .join(" · ");
+  const shares = selectedSplitShares();
+  const sumCents = shares.reduce((sum, share) =>
+    sum + (Number.isFinite(share.amount) ? Math.round(share.amount * 100) : 0), 0);
+  const totalCents = Math.round(amount * 100);
+  const differenceCents = totalCents - sumCents;
   const installments = Number($('#expense-form [name="installments"]').value) || 1;
   const amountIsInstallment = $("#expense-form").dataset.amountIsInstallment === "true";
-  preview.textContent = amountIsInstallment
-    ? `Em cada parcela: ${sharesText}.`
-    : installments > 1
-      ? `No total da compra: ${sharesText}. Cada parcela também é dividida igualmente.`
-      : `Fica assim: ${sharesText}.`;
+  const scope = amountIsInstallment
+    ? "de cada parcela"
+    : installments > 1 ? "do total da compra (cada parcela segue a mesma proporção)" : "da compra";
+  preview.textContent = differenceCents === 0
+    ? `Soma das partes: ${money(sumCents / 100)} ${scope} — fecha com o valor.`
+    : differenceCents > 0
+      ? `Soma das partes: ${money(sumCents / 100)} de ${money(amount)} ${scope} — faltam ${money(differenceCents / 100)}.`
+      : `Soma das partes: ${money(sumCents / 100)} de ${money(amount)} ${scope} — sobram ${money(-differenceCents / 100)}.`;
 }
 
 // contextUserId é a pessoa em contexto na lista (filtro por responsável do
@@ -1207,6 +1241,43 @@ $("#link-profile").addEventListener("click", async () => {
     button.disabled = false;
   }
 });
+const monthLabel = month => {
+  const [year, monthNumber] = String(month || "").split("-").map(Number);
+  if (!year || !monthNumber) return "";
+  return new Date(year, monthNumber - 1, 1)
+    .toLocaleDateString("pt-BR", { month: "short", year: "numeric" });
+};
+const addMonths = (month, offset) => {
+  const [year, monthNumber] = String(month || "").split("-").map(Number);
+  if (!year || !monthNumber) return "";
+  const date = new Date(year, monthNumber - 1 + offset, 1);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+};
+
+// Dica do parcelamento livre: deixa claro que o valor é o total (ou o da
+// parcela, em compra vinda da fatura) e em quais faturas as parcelas
+// restantes caem, a partir da parcela atual no mês de referência.
+function updateInstallmentHint() {
+  const installments = Number($('#expense-form [name="installments"]').value) || 1;
+  const current = Number($('#expense-form [name="currentInstallment"]').value) || 1;
+  const referenceMonth = $('#expense-form [name="installmentReferenceMonth"]').value;
+  const amountIsInstallment = $("#expense-form").dataset.amountIsInstallment === "true";
+  const hint = $("#expense-installment-hint");
+  if (installments <= 1) {
+    hint.textContent = amountIsInstallment
+      ? "Compra à vista lida da fatura, na fatura do mês de referência."
+      : "Compra à vista, na fatura do mês da compra.";
+    return;
+  }
+  const lastMonth = addMonths(referenceMonth, installments - current);
+  const range = current === installments
+    ? `parcela ${current}/${installments} em ${monthLabel(referenceMonth)}`
+    : `parcela ${current}/${installments} em ${monthLabel(referenceMonth)} até ${installments}/${installments} em ${monthLabel(lastMonth)}`;
+  hint.textContent = amountIsInstallment
+    ? `O valor é o de cada parcela: ${range}.`
+    : `O valor total será dividido em ${installments} parcelas iguais: ${range}. Meses anteriores não ganham lançamento.`;
+}
+
 function openExpenseCreate() {
   if (!cards.length) {
     alert(activeUser?.role === "admin"
@@ -1218,12 +1289,17 @@ function openExpenseCreate() {
     .forEach(option => option.remove());
   $("#expense-form").reset();
   $("#expense-form").dataset.amountIsInstallment = "false";
+  $("#expense-form").dataset.splitCustomized = "false";
   $("#expense-form [name=id]").value = "";
   $("#expense-modal-title").textContent = "Nova compra";
   $("#expense-submit").textContent = "Salvar compra";
   $("#expense-amount-label").firstChild.textContent = "Valor total da compra";
-  $("#expense-installment-hint").textContent = "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
   $('#expense-form [name="date"]').value = new Date().toISOString().slice(0, 10);
+  $('#expense-form [name="installments"]').value = "1";
+  $('#expense-form [name="currentInstallment"]').value = "1";
+  $('#expense-form [name="installmentReferenceMonth"]').value =
+    $('#expense-form [name="date"]').value.slice(0, 7);
+  updateInstallmentHint();
   const userHint = $("#expense-user-hint");
   userHint.hidden = activeUser?.role === "admin";
   userHint.textContent = "A compra entra no seu nome. “Dividir para todos” reparte entre quem tem acesso a este cartão; em “Dividido por…” você escolhe quem participará.";
@@ -1240,11 +1316,17 @@ function openExpenseEdit(id, { splitSelected = false } = {}) {
   $("#expense-form").dataset.amountIsInstallment = String(Boolean(expense.amountIsInstallment));
   const isShared = Boolean(expense.shares?.length);
   const isAdmin = activeUser?.role === "admin";
+  $("#expense-form").dataset.splitCustomized = isShared && isAdmin ? "true" : "false";
   if (splitSelected || (isShared && isAdmin)) {
     $("#expense-form [name=user]").value = "__split_selected__";
-    renderSplitParticipants(isShared && isAdmin
-      ? expense.shares.map(share => share.userId)
-      : activeUser ? [activeUser.id] : []);
+    renderSplitParticipants(
+      isShared && isAdmin
+        ? expense.shares.map(share => share.userId)
+        : activeUser ? [activeUser.id] : [],
+      isShared && isAdmin
+        ? Object.fromEntries(expense.shares.map(share => [share.userId, Number(share.amount).toFixed(2)]))
+        : {}
+    );
   } else {
     $("#expense-form [name=user]").value = isShared ? "__split__" : expense.userId || "";
     renderSplitParticipants(activeUser ? [activeUser.id] : []);
@@ -1262,13 +1344,15 @@ function openExpenseEdit(id, { splitSelected = false } = {}) {
   cardSelect.value = expense.cardId;
   $("#expense-form [name=category]").value = expense.categoryId || "";
   $("#expense-form [name=status]").value = expense.status || "planned";
-  $("#expense-form [name=installments]").value = String(expense.installments || 1);
+  $('#expense-form [name="installments"]').value = String(expense.installments || 1);
+  $('#expense-form [name="currentInstallment"]').value = String(expense.installmentStartNumber || 1);
+  $('#expense-form [name="installmentReferenceMonth"]').value =
+    expense.installmentStartMonth || String(expense.date || "").slice(0, 7);
   $("#expense-amount-label").firstChild.textContent = expense.amountIsInstallment
     ? "Valor da parcela"
     : "Valor total da compra";
-  $("#expense-installment-hint").textContent = expense.amountIsInstallment
-    ? "O valor lido da fatura permanece igual; a numeração segue até o total de parcelas."
-    : "O valor será dividido igualmente nas faturas mensais, começando no mês da compra.";
+  updateInstallmentHint();
+  updateExpenseSplitPanel();
   $("#expense-modal-title").textContent = "Editar compra";
   $("#expense-submit").textContent = "Salvar alterações";
   const userHint = $("#expense-user-hint");
@@ -1325,10 +1409,53 @@ async function updateExpenseOwner(select) {
   }
 }
 $("#open-expense").addEventListener("click", openExpenseCreate);
-$("#expense-user").addEventListener("change", updateExpenseSplitPanel);
-$('#expense-form [name="amount"]').addEventListener("input", updateExpenseSplitPanel);
-$('#expense-form [name="installments"]').addEventListener("change", updateExpenseSplitPanel);
-$("#expense-split-participants").addEventListener("change", updateExpenseSplitPanel);
+$("#expense-user").addEventListener("change", () => {
+  if ($("#expense-user").value === "__split_selected__" &&
+      $("#expense-form").dataset.splitCustomized !== "true") {
+    fillEqualSplitAmounts();
+  }
+  updateExpenseSplitPanel();
+});
+$('#expense-form [name="amount"]').addEventListener("input", () => {
+  if ($("#expense-form").dataset.splitCustomized !== "true") fillEqualSplitAmounts();
+  updateExpenseSplitPanel();
+});
+for (const field of ["installments", "currentInstallment", "installmentReferenceMonth"]) {
+  $(`#expense-form [name="${field}"]`).addEventListener("input", () => {
+    updateInstallmentHint();
+    updateExpenseSplitPanel();
+  });
+}
+$('#expense-form [name="date"]').addEventListener("change", () => {
+  // Compra nova começando da parcela 1: o mês de referência acompanha a
+  // data da compra até o usuário mexer nele.
+  if (!$("#expense-form [name=id]").value &&
+      Number($('#expense-form [name="currentInstallment"]').value) === 1) {
+    $('#expense-form [name="installmentReferenceMonth"]').value =
+      $('#expense-form [name="date"]').value.slice(0, 7);
+  }
+  updateInstallmentHint();
+});
+$("#expense-split-participants").addEventListener("change", event => {
+  if (event.target.name === "splitUser") {
+    const amountInput = document.querySelector(
+      `#expense-split-participants input[name="splitAmount"][data-user-id="${CSS.escape(event.target.value)}"]`
+    );
+    if (amountInput) amountInput.disabled = !event.target.checked;
+    fillEqualSplitAmounts();
+  }
+  updateExpenseSplitPanel();
+});
+$("#expense-split-participants").addEventListener("input", event => {
+  if (event.target.name === "splitAmount") {
+    $("#expense-form").dataset.splitCustomized = "true";
+    updateExpenseSplitPanel();
+  }
+});
+$("#expense-split-equal").addEventListener("click", () => {
+  fillEqualSplitAmounts();
+  updateExpenseSplitPanel();
+});
 function openCardCreate() {
   $("#card-form").reset();
   $("#card-form [name=id]").value = "";
@@ -1487,23 +1614,46 @@ onSubmit("#expense-form", async event => {
   const id = form.get("id");
   const splitAmongCardMembers = form.get("user") === "__split__";
   const splitSelected = form.get("user") === "__split_selected__";
-  const splitUserIds = splitSelected ? selectedSplitUserIds() : null;
-  if (splitSelected && splitUserIds.length < 2) {
+  const splitShares = splitSelected ? selectedSplitShares() : null;
+  if (splitSelected && splitShares.length < 2) {
     alert("Escolha pelo menos duas pessoas para dividir a compra.");
     updateExpenseSplitPanel();
     return;
   }
+  const amount = Number(form.get("amount"));
+  if (splitSelected) {
+    const sumCents = splitShares.reduce((sum, share) =>
+      sum + (Number.isFinite(share.amount) ? Math.round(share.amount * 100) : 0), 0);
+    if (splitShares.some(share => !Number.isFinite(share.amount) || share.amount <= 0) ||
+        sumCents !== Math.round(amount * 100)) {
+      alert("A soma dos valores da divisão precisa fechar com o valor da compra. Confira os valores por participante.");
+      updateExpenseSplitPanel();
+      return;
+    }
+  }
+  const installments = Number(form.get("installments"));
+  const currentInstallment = Number(form.get("currentInstallment"));
+  if (!Number.isInteger(installments) || installments < 1 || installments > 36 ||
+      !Number.isInteger(currentInstallment) || currentInstallment < 1 ||
+      currentInstallment > installments ||
+      !/^\d{4}-(0[1-9]|1[0-2])$/.test(form.get("installmentReferenceMonth") || "")) {
+    alert("Confira o parcelamento: número de parcelas de 1 a 36, parcela atual dentro do total e o mês da parcela atual.");
+    updateInstallmentHint();
+    return;
+  }
   const expenseData = {
     description: form.get("description"),
-    amount: Number(form.get("amount")),
+    amount,
     date: form.get("date"),
     userId: splitAmongCardMembers || splitSelected ? null : form.get("user"),
     cardId: form.get("card"),
     categoryId: form.get("category") || null,
     status: form.get("status"),
-    installments: Number(form.get("installments")),
+    installments,
+    currentInstallment,
+    installmentReferenceMonth: form.get("installmentReferenceMonth"),
     splitAmongCardMembers,
-    ...(splitSelected ? { splitUserIds } : {})
+    ...(splitSelected ? { splitShares } : {})
   };
   try {
     await api(id ? `/api/expenses/${encodeURIComponent(id)}` : "/api/expenses", {

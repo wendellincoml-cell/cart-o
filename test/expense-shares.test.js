@@ -66,3 +66,36 @@ test("unshared purchases remain attributed to their single owner", () => {
   assert.equal(getUserExpenseAmount(row, "user-a"), 12.25);
   assert.equal(getUserExpenseAmount(row, "user-b"), 0);
 });
+
+test("custom split amounts keep their proportion in each installment", () => {
+  const expense = {
+    userId: null,
+    amount: 300,
+    shares: [
+      { userId: "user-a", userName: "Ana", amount: 210 },
+      { userId: "user-b", userName: "Bia", amount: 90 }
+    ]
+  };
+  const shares = getInstallmentShares(expense, { number: 2, count: 3, amount: 100 });
+  assert.deepEqual(shares.map(share => [share.userId, share.amount]), [
+    ["user-a", 70],
+    ["user-b", 30]
+  ]);
+  assert.equal(getUserExpenseAmount(
+    { expense, installment: { number: 2, count: 3, amount: 100 } }, "user-b"), 30);
+});
+
+test("custom split rounding keeps the installment sum exact", () => {
+  const expense = {
+    userId: null,
+    amount: 100,
+    shares: [
+      { userId: "user-a", amount: 33.33 },
+      { userId: "user-b", amount: 33.33 },
+      { userId: "user-c", amount: 33.34 }
+    ]
+  };
+  const shares = getInstallmentShares(expense, { number: 1, count: 3, amount: 33.33 });
+  assert.equal(
+    Math.round(shares.reduce((sum, share) => sum + share.amount, 0) * 100), 3333);
+});
