@@ -11,6 +11,7 @@ import { buildMonthlyReportCsv } from "./expense-report.js";
 import {
   getExpenseListAmount,
   getInstallmentShares,
+  getSplitInstallmentPreview,
   getUserExpenseAmount,
   splitAmountEqually,
   sumExpenseListAmount
@@ -334,14 +335,33 @@ function updateExpenseSplitPanel() {
   panel.hidden = !isSplitSelected;
   if (!isSplitSelected) return;
   const preview = $("#expense-split-preview");
+  const monthlyPreview = $("#expense-split-monthly-preview");
+  const installments = Number($('#expense-form [name="installments"]').value) || 1;
+  const currentInstallment = Number($('#expense-form [name="currentInstallment"]').value) || 1;
+  const amountIsInstallment = $("#expense-form").dataset.amountIsInstallment === "true";
+  // A base dos valores por participante muda conforme a origem da compra:
+  // manual divide o total, importada divide cada parcela. Rotular a base
+  // evita a impressão de que o valor do mês "subiu" para o total.
+  const basisLabel = amountIsInstallment
+    ? "em cada parcela"
+    : installments > 1 ? "no total da compra" : "nesta compra";
+  $("#expense-split-basis").textContent =
+    `Os valores ao lado de cada pessoa são a parte dela ${basisLabel}.`;
+  for (const input of document.querySelectorAll(
+    '#expense-split-participants input[name="splitAmount"]')) {
+    const member = familyMembers.find(item => item.id === input.dataset.userId);
+    if (member) input.setAttribute("aria-label", `Valor de ${member.name} ${basisLabel}`);
+  }
   const participantIds = selectedSplitUserIds();
   if (participantIds.length < 2) {
     preview.textContent = "Marque pelo menos duas pessoas para dividir a compra entre elas.";
+    monthlyPreview.hidden = true;
     return;
   }
   const amount = Number($('#expense-form [name="amount"]').value);
   if (!Number.isFinite(amount) || amount <= 0) {
     preview.textContent = `Divisão entre ${participantIds.length} pessoas. Informe o valor da compra para conferir a soma das partes.`;
+    monthlyPreview.hidden = true;
     return;
   }
   const shares = selectedSplitShares();
@@ -349,8 +369,6 @@ function updateExpenseSplitPanel() {
     sum + (Number.isFinite(share.amount) ? Math.round(share.amount * 100) : 0), 0);
   const totalCents = Math.round(amount * 100);
   const differenceCents = totalCents - sumCents;
-  const installments = Number($('#expense-form [name="installments"]').value) || 1;
-  const amountIsInstallment = $("#expense-form").dataset.amountIsInstallment === "true";
   const scope = amountIsInstallment
     ? "de cada parcela"
     : installments > 1 ? "do total da compra (cada parcela segue a mesma proporção)" : "da compra";
@@ -359,6 +377,35 @@ function updateExpenseSplitPanel() {
     : differenceCents > 0
       ? `Soma das partes: ${money(sumCents / 100)} de ${money(amount)} ${scope} — faltam ${money(differenceCents / 100)}.`
       : `Soma das partes: ${money(sumCents / 100)} de ${money(amount)} ${scope} — sobram ${money(-differenceCents / 100)}.`;
+  // Prévia do mês: quanto cada um paga na parcela da fatura de referência,
+  // na mesma proporção dos valores acima. É o número que entra no total do
+  // mês de cada pessoa — não o total da compra.
+  const monthly = getSplitInstallmentPreview({
+    amount,
+    installments,
+    currentInstallment,
+    referenceMonth: $('#expense-form [name="installmentReferenceMonth"]').value,
+    amountIsInstallment,
+    shares
+  });
+  if (!monthly) {
+    monthlyPreview.hidden = true;
+    return;
+  }
+  const parts = monthly.monthlyShares.map(share => {
+    const member = familyMembers.find(item => item.id === share.userId);
+    const firstName = String(member?.name || "Membro").split(" ")[0];
+    return `${firstName} ${money(share.amount)}`;
+  }).join(" · ");
+  const remaining = currentInstallment > 1
+    ? ` Os valores acima são ${amountIsInstallment ? "de cada parcela" : "do total da compra"};` +
+      ` restam as parcelas ${currentInstallment}/${installments}` +
+      (currentInstallment < installments ? ` a ${installments}/${installments}` : "") +
+      ", e os meses anteriores não entram."
+    : "";
+  monthlyPreview.textContent =
+    `Nesta fatura, parcela ${monthly.number}/${monthly.count} de ${money(monthly.installmentAmount)}: ${parts}.${remaining}`;
+  monthlyPreview.hidden = false;
 }
 
 // contextUserId é a pessoa em contexto na lista (filtro por responsável do

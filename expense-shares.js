@@ -1,3 +1,5 @@
+import { installmentForMonth } from "./expense-installments.js";
+
 export function splitAmountEqually(amount, userIds) {
   const participants = [...new Set(userIds)].sort();
   if (!participants.length) throw new Error("A divisão exige pelo menos um usuário autorizado.");
@@ -41,6 +43,45 @@ export function getInstallmentShares(expense, installment) {
     remainder -= 1;
   }
   return shares.map((share, index) => ({ ...share, amount: floored[index] / 100 }));
+}
+
+// Prévia da divisão de compra parcelada no formulário: os campos por
+// participante são sobre o total da compra (manual) ou sobre cada parcela
+// (importada, amountIsInstallment), mas quem divide quer saber quanto cada
+// um paga na fatura do mês de referência. Devolve a parcela desse mês e a
+// parte de cada participante nela, na mesma proporção/arredondamento de
+// getInstallmentShares — a soma mensal fecha exatamente com a parcela.
+export function getSplitInstallmentPreview({
+  amount,
+  installments = 1,
+  currentInstallment = 1,
+  referenceMonth = "",
+  amountIsInstallment = false,
+  shares = []
+} = {}) {
+  const count = Number(installments) || 1;
+  const current = Number(currentInstallment) || 1;
+  if (count <= 1 || current < 1 || current > count) return null;
+  if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) return null;
+  const validShares = shares.filter(share =>
+    Number.isFinite(Number(share.amount)) && Number(share.amount) > 0);
+  if (validShares.length < 2) return null;
+  const installment = installmentForMonth({
+    amount: Number(amount),
+    installments: count,
+    amountIsInstallment: Boolean(amountIsInstallment),
+    installmentStartNumber: current,
+    installmentStartMonth: referenceMonth,
+    date: `${referenceMonth}-01`
+  }, referenceMonth);
+  if (!installment) return null;
+  return {
+    number: installment.number,
+    count: installment.count,
+    installmentAmount: installment.amount,
+    remainingCount: count - current + 1,
+    monthlyShares: getInstallmentShares({ shares: validShares }, installment)
+  };
 }
 
 export function getUserExpenseAmount(row, userId) {
