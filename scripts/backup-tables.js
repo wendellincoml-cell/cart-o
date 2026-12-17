@@ -13,7 +13,7 @@ export const BACKUP_TABLE_COLUMNS = {
   expenses: [
     "id", "family_id", "description", "amount", "purchase_date", "user_id", "card_id",
     "category_id", "installments", "amount_is_installment", "installment_start_month",
-    "installment_start_number", "status", "created_at"
+    "installment_start_number", "status", "created_at", "deleted_at", "deleted_by"
   ],
   expense_shares: ["expense_id", "user_id", "amount"],
   budgets: ["id", "family_id", "category_id", "user_id", "month", "amount", "created_at"],

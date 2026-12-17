@@ -21,6 +21,7 @@ let familyMembers = [];
 let cards = [];
 let categories = [];
 let expenses = [];
+let deletedExpenses = [];
 let budgets = [];
 let invoicePayments = [];
 let activeUser = null;
@@ -142,12 +143,19 @@ function renderColorPicker(selectSelector, containerId) {
 }
 renderAvatarPicker();
 let toastTimer = null;
-function showToast(message) {
+function showToast(message, action = null) {
   const toast = $("#toast");
-  toast.textContent = message;
+  $("#toast-message").textContent = message;
+  const actionButton = $("#toast-action");
+  actionButton.hidden = !action;
+  actionButton.textContent = action?.label || "Desfazer";
+  actionButton.onclick = action ? async () => {
+    actionButton.disabled = true;
+    try { await action.run(); } finally { actionButton.disabled = false; toast.hidden = true; }
+  } : null;
   toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, action ? 8000 : 3500);
 }
 const money = value => Number(value || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const monthKey = date => String(date || "").slice(0, 7);
@@ -221,6 +229,7 @@ function applySession(data) {
   cards = data.cards || [];
   categories = data.categories || [];
   expenses = data.expenses || [];
+  deletedExpenses = data.deletedExpenses || [];
   budgets = data.budgets || [];
   invoicePayments = data.invoicePayments || [];
   $("#login-screen").hidden = true;
@@ -816,7 +825,7 @@ $("#claim-selected-expenses").addEventListener("click", async () => {
 $("#delete-selected-expenses").addEventListener("click", async () => {
   const ids = [...$("#all-expenses").querySelectorAll("[data-expense-select]:checked")]
     .map(checkbox => checkbox.dataset.expenseSelect);
-  if (!ids.length || !confirm(`Excluir ${ids.length} compra(s) selecionada(s)? Esta ação não pode ser desfeita.`)) return;
+  if (!ids.length || !confirm(`Excluir ${ids.length} compra(s) selecionada(s)? Elas vão para a lixeira e podem ser restauradas.`)) return;
   const button = $("#delete-selected-expenses");
   button.disabled = true;
   try {
@@ -824,10 +833,15 @@ $("#delete-selected-expenses").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ ids })
     });
-    const deletedIds = new Set(ids);
-    expenses = expenses.filter(expense => !deletedIds.has(expense.id));
-    renderDashboard();
-    renderUsers();
+    await refreshSession();
+    showToast(ids.length === 1 ? "Compra excluída." : `${ids.length} compras excluídas.`, {
+      label: "Desfazer",
+      run: async () => {
+        await api("/api/expenses/bulk-restore", { method: "POST", body: JSON.stringify({ ids }) });
+        await refreshSession();
+        showToast(ids.length === 1 ? "Compra restaurada." : `${ids.length} compras restauradas.`);
+      }
+    });
   } catch (error) {
     alert(error.message);
     updateBulkDeleteControls();
@@ -882,6 +896,61 @@ function renderUsers() {
   $("#user-grid").querySelectorAll("[data-user-delete]").forEach(button => button.addEventListener("click", () => deleteUser(button.dataset.userDelete)));
 }
 
+function renderTrash() {
+  const trashButton = document.querySelector('[data-expense-subpage="trash"]');
+  if (trashButton) trashButton.textContent = deletedExpenses.length ? `Lixeira (${deletedExpenses.length})` : "Lixeira";
+  const element = $("#trash-expenses-list");
+  if (!element) return;
+  if (!deletedExpenses.length) {
+    element.innerHTML = '<div class="empty">Nenhuma compra excluída</div>';
+    return;
+  }
+  element.innerHTML = deletedExpenses.map(expense => {
+    const card = cards.find(item => item.id === expense.cardId) || { name: expense.cardName || "Cartão da família" };
+    const ownerLabel = expense.shares?.length
+      ? `Dividida entre ${expense.shares.length} participantes`
+      : expense.userName || "Sem responsável";
+    const deletedDate = expense.deletedAt
+      ? new Date(expense.deletedAt).toLocaleDateString("pt-BR")
+      : "";
+    const installmentLabel = expense.installments > 1 ? ` · ${expense.installments}x` : "";
+    return `<div class="expense-item trash-item">
+      <div class="expense-icon">🗑</div>
+      <div class="expense-info"><strong>${escapeHTML(expense.description)}</strong>
+        <small>${escapeHTML(ownerLabel)} · ${escapeHTML(card.name)} · compra em ${new Date(`${expense.date}T12:00:00`).toLocaleDateString("pt-BR")}${installmentLabel}</small>
+        <small>Excluída em ${escapeHTML(deletedDate)}${expense.deletedByName ? ` por ${escapeHTML(expense.deletedByName)}` : ""}</small>
+        <div class="record-actions trash-actions">
+          <button type="button" class="text-action" data-expense-restore="${escapeHTML(expense.id)}">Restaurar</button>
+          <button type="button" class="text-action danger" data-expense-permanent-delete="${escapeHTML(expense.id)}">Excluir definitivamente</button>
+        </div>
+      </div>
+      <div class="expense-amount"><strong>${money(expense.amount)}</strong></div>
+    </div>`;
+  }).join("");
+  element.querySelectorAll("[data-expense-restore]").forEach(button =>
+    button.addEventListener("click", () => restoreExpense(button.dataset.expenseRestore)));
+  element.querySelectorAll("[data-expense-permanent-delete]").forEach(button =>
+    button.addEventListener("click", () => permanentlyDeleteExpense(button.dataset.expensePermanentDelete)));
+}
+
+async function restoreExpense(id) {
+  try {
+    await api(`/api/expenses/${encodeURIComponent(id)}/restore`, { method: "POST", body: "{}" });
+    await refreshSession();
+    showToast("Compra restaurada.");
+  } catch (error) { alert(error.message); }
+}
+
+async function permanentlyDeleteExpense(id) {
+  const expense = deletedExpenses.find(item => item.id === id);
+  if (!confirm(`Excluir definitivamente "${expense?.description || "esta compra"}"? Esta ação não pode ser desfeita.`)) return;
+  try {
+    await api(`/api/expenses/${encodeURIComponent(id)}/permanent`, { method: "DELETE", body: "{}" });
+    await refreshSession();
+    showToast("Compra excluída definitivamente.");
+  } catch (error) { alert(error.message); }
+}
+
 function render() {
   const isAdmin = activeUser?.role === "admin";
   $("#open-card").hidden = !isAdmin;
@@ -895,6 +964,7 @@ function render() {
     isAdmin ? "Seleção de compras" : "Para identificar";
   renderOptions();
   renderDashboard();
+  renderTrash();
   renderCards();
   renderCategories();
   renderBudgets();
@@ -996,8 +1066,10 @@ document.querySelectorAll("[data-expense-subpage]").forEach(button => button.add
   });
   $("#expense-selection").classList.toggle("active", expenseSubpage === "selection");
   $("#my-expenses").classList.toggle("active", expenseSubpage === "mine");
+  $("#expense-trash").classList.toggle("active", expenseSubpage === "trash");
   if ($("#expenses").classList.contains("active")) {
     $("#page-title").textContent = expenseSubpage === "mine" ? "Minhas compras"
+      : expenseSubpage === "trash" ? "Lixeira"
       : activeUser?.role === "admin" ? "Seleção de compras" : "Para identificar";
   }
 }));
@@ -1012,6 +1084,7 @@ document.querySelectorAll(".nav-item").forEach(button => button.addEventListener
   const titles = {
     dashboard: "Visão geral",
     expenses: expenseSubpage === "mine" ? "Minhas compras"
+      : expenseSubpage === "trash" ? "Lixeira"
       : activeUser?.role === "admin" ? "Seleção de compras" : "Para identificar",
     cards: "Cartões",
     users: "Usuários",
@@ -1200,10 +1273,18 @@ function openExpenseEdit(id, { splitSelected = false } = {}) {
   open("#expense-modal");
 }
 async function deleteExpense(id) {
-  if (!confirm("Excluir esta compra?")) return;
+  if (!confirm("Excluir esta compra? Ela vai para a lixeira e pode ser restaurada.")) return;
   try {
     await api(`/api/expenses/${encodeURIComponent(id)}`, { method: "DELETE", body: "{}" });
     await refreshSession();
+    showToast("Compra excluída.", {
+      label: "Desfazer",
+      run: async () => {
+        await api(`/api/expenses/${encodeURIComponent(id)}/restore`, { method: "POST", body: "{}" });
+        await refreshSession();
+        showToast("Compra restaurada.");
+      }
+    });
   } catch (error) { alert(error.message); }
 }
 async function updateExpenseOwner(select) {

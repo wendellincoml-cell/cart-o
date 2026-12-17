@@ -1006,7 +1006,10 @@ test("administrator can bulk delete selected purchases", async () => {
   });
   assert.equal(deleted.status, 200);
   assert.deepEqual(await deleted.json(), { deleted: 2 });
-  for (const id of ids) assert.equal(await db.get("SELECT id FROM expenses WHERE id = ?", [id]), undefined);
+  for (const id of ids) {
+    const row = await db.get("SELECT deleted_at FROM expenses WHERE id = ?", [id]);
+    assert.ok(row?.deleted_at, "exclusão em lote deve ser soft delete (lixeira)");
+  }
 });
 
 test("password reset flow rejects short passwords", async () => {
@@ -1432,4 +1435,132 @@ test("login failures are rate limited per account and IP", async () => {
     method: "POST", headers, body
   });
   assert.equal(limited.status, 429);
+});
+
+test("deleted split installment purchase leaves totals, sits in trash and restores intact", async () => {
+  await fetch(`${baseUrl}/api/users/user-ana`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ cardIds: ["card-nubank"] })
+  });
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "Compra dividida para lixeira",
+      amount: 300,
+      date: "2026-12-10",
+      cardId: "card-nubank",
+      installments: 3,
+      splitAmongCardMembers: true
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+  assert.ok(expense.shares.length >= 2);
+
+  const deleted = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: "{}"
+  });
+  assert.equal(deleted.status, 200);
+
+  const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  assert.ok(!adminSession.expenses.some(item => item.id === expense.id));
+  const trashed = adminSession.deletedExpenses.find(item => item.id === expense.id);
+  assert.ok(trashed);
+  assert.equal(trashed.installments, 3);
+  assert.equal(trashed.shares.length, expense.shares.length);
+  assert.ok(trashed.deletedAt);
+
+  // Membro participante não vê a excluída dividida na lixeira nem restaura.
+  const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(r => r.json());
+  assert.ok(!memberSession.expenses.some(item => item.id === expense.id));
+  assert.ok(!memberSession.deletedExpenses.some(item => item.id === expense.id));
+  const memberRestore = await fetch(`${baseUrl}/api/expenses/${expense.id}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  assert.equal(memberRestore.status, 403);
+
+  const restored = await fetch(`${baseUrl}/api/expenses/${expense.id}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: "{}"
+  });
+  assert.equal(restored.status, 200);
+  const restoredExpense = await restored.json();
+  assert.equal(restoredExpense.amount, 300);
+  assert.equal(restoredExpense.installments, 3);
+  assert.equal(restoredExpense.shares.length, expense.shares.length);
+  assert.equal(
+    Math.round(restoredExpense.shares.reduce((sum, share) => sum + share.amount, 0) * 100),
+    30000
+  );
+  const afterRestore = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  assert.ok(afterRestore.expenses.some(item => item.id === expense.id));
+  assert.ok(!afterRestore.deletedExpenses.some(item => item.id === expense.id));
+});
+
+test("member deletes and restores own purchase; permanent delete only from trash", async () => {
+  const created = await fetch(`${baseUrl}/api/expenses`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: memberCookie,
+      "Idempotency-Key": randomUUID()
+    },
+    body: JSON.stringify({
+      description: "Compra da Ana para lixeira",
+      amount: 42.5,
+      date: "2026-12-11",
+      cardId: "card-nubank"
+    })
+  });
+  assert.equal(created.status, 201);
+  const expense = await created.json();
+
+  const permanentWhileActive = await fetch(`${baseUrl}/api/expenses/${expense.id}/permanent`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  assert.equal(permanentWhileActive.status, 404);
+  assert.ok(await db.get("SELECT id FROM expenses WHERE id = ?", [expense.id]));
+
+  const deleted = await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  assert.equal(deleted.status, 200);
+  const memberSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberCookie } }).then(r => r.json());
+  assert.ok(!memberSession.expenses.some(item => item.id === expense.id));
+  assert.ok(memberSession.deletedExpenses.some(item => item.id === expense.id));
+
+  const restored = await fetch(`${baseUrl}/api/expenses/${expense.id}/restore`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  assert.equal(restored.status, 200);
+
+  await fetch(`${baseUrl}/api/expenses/${expense.id}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  const permanent = await fetch(`${baseUrl}/api/expenses/${expense.id}/permanent`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", Cookie: memberCookie },
+    body: "{}"
+  });
+  assert.equal(permanent.status, 200);
+  assert.equal(await db.get("SELECT id FROM expenses WHERE id = ?", [expense.id]), undefined);
 });
