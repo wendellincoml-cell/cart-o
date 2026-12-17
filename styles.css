@@ -26,5 +26,7 @@
 .split-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
 .split-actions .secondary { padding: 8px 12px; font-size: 12px; }
 .split-panel .field-hint { margin: 0; }
+#expense-split-basis { margin-bottom: 10px; }
+.split-panel .split-monthly-preview { margin-top: 8px; background: #f1effa; color: #51449a; font-weight: 650; }
 .installment-grid { grid-template-columns: 1fr 1fr 1.3fr; }
 @media (max-width: 720px) { .installment-grid { grid-template-columns: 1fr 1fr; } .installment-grid label:last-child { grid-column: 1 / -1; } }
