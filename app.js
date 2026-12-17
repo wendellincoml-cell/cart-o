@@ -41,8 +41,6 @@ let importedInvoiceTotalOverride = null;
 let importedDestination = null;
 let importedChargesChecked = true;
 let importingExpenses = false;
-// Filtros e lixeira vivem no menu hambúrguer da tela de Compras.
-$("#expense-menu-filters").append(document.querySelector(".expense-filters"));
 let lastReportRows = [];
 let lastReportContextUserId = null;
 let lastReportScopeLabel = "";
@@ -132,6 +130,8 @@ function renderAvatarPicker() {
 }
 
 const $ = selector => document.querySelector(selector);
+// Filtros e lixeira vivem no menu hambúrguer da tela de Compras.
+$("#expense-menu-filters").append(document.querySelector(".expense-filters"));
 const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 function renderColorPicker(selectSelector, containerId) {
   const select = document.querySelector(selectSelector);
