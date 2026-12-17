@@ -186,3 +186,60 @@ test("manual purchase already in progress lands only on the remaining invoices",
   });
   assert.equal(installmentForMonth(expense, "2027-02"), null);
 });
+
+test("amounts without thousands separator are not truncated or sign-flipped", () => {
+  const invoice = parseInvoicePdf([
+    "10/12 LOJA 1234,56",
+    "11/12 ESTORNO LOJA -1234,56",
+    "12/12 OUTRA LOJA 1000,00",
+    "13/12 CREDITO LOJA (1234,56)"
+  ], "2026-12");
+  assert.deepEqual(invoice.debits.map(row => [row.description, row.amount]),
+    [["LOJA", 1234.56], ["OUTRA LOJA", 1000]]);
+  assert.deepEqual(invoice.credits.map(row => row.amount), [1234.56, 1234.56]);
+});
+
+test("classification uses context for payment, credit and limit words", () => {
+  const invoice = parseInvoicePdf([
+    "10/12 PAGAMENTO BOLETO 100,00",
+    "10/12 CREDITO PESSOAL 200,00",
+    "10/12 AJUSTE TARIFA 15,00",
+    "10/12 LOJA LIMITE MODAS 80,00",
+    "10/12 PAGAMENTO DA FATURA -500,00",
+    "10/12 LIMITE DE CREDITO 5.000,00"
+  ], "2026-12");
+  assert.deepEqual(invoice.debits.map(row => row.amount), [100, 200, 15, 80]);
+  assert.deepEqual(invoice.payments.map(row => row.amount), [500]);
+  assert.equal(invoice.credits.length, 0);
+});
+
+test("product fractions are not installments and future section ends", () => {
+  const invoice = parseInvoicePdf([
+    "10/12 CAMISA 2/3 MANGA 90,00",
+    "Compras parceladas -",
+    "proximas faturas",
+    "10/12 LOJA FUTURA 02/10 50,00",
+    "Lancamentos: compras e saques",
+    "11/12 MERCADO 70,00",
+    "15/01 LOJA ANTIGA 12/12 60,00"
+  ], "2027-01");
+  assert.deepEqual(invoice.debits.map(row => [row.description, row.installments, row.date]), [
+    ["CAMISA 2/3 MANGA", 1, "2026-12-10"],
+    ["MERCADO", 1, "2026-12-11"],
+    ["LOJA ANTIGA", 12, "2026-01-15"]
+  ]);
+});
+
+test("CSV headers map by priority and separate installment columns work", () => {
+  const invoice = parseInvoiceCSV(
+    "Descricao;Cartao de credito;Valor total;Valor da parcela;Parcela atual;Total de parcelas\n" +
+    "Loja;5248;1.000,00;100,00;3;10\n" +
+    "Estorno loja;5248;-40,00;-40,00;1;1",
+    "2026-12"
+  );
+  assert.equal(invoice.debits.length, 1);
+  assert.equal(invoice.debits[0].amount, 100);
+  assert.equal(invoice.debits[0].installmentNumber, 3);
+  assert.equal(invoice.debits[0].installments, 10);
+  assert.deepEqual(invoice.credits.map(row => row.amount), [40]);
+});
