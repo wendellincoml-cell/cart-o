@@ -71,6 +71,19 @@
     .import-card-picker select { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:#fff; font:inherit; }
     .import-total, .expenses-total { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:13px 0 2px; font-size:13px; font-weight:750; }
     .import-total { margin-top:8px; border-top:1px solid var(--line); }
+    .import-section-title { margin:16px 0 2px; font-size:11px; letter-spacing:1.2px; font-weight:800; color:var(--muted); text-transform:uppercase; }
+    .import-section-title:first-child { margin-top:0; }
+    .import-credit-row { grid-template-columns:auto 1fr auto; opacity:.85; }
+    .import-badge { font-size:10px; font-weight:800; color:#2f7d5b; background:#e5f4ec; border-radius:20px; padding:3px 8px; white-space:nowrap; }
+    .import-credit-row .expense-amount strong { color:#2f7d5b; }
+    .import-reconcile { margin-top:14px; border:1px solid var(--line); border-radius:12px; padding:14px; background:#faf9f6; }
+    .import-reconcile .import-section-title { margin-top:0; }
+    .import-reconcile-row { display:flex; justify-content:space-between; gap:12px; padding:5px 0; font-size:13px; }
+    .import-reconcile-total { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:8px 0 0; font-size:13px; font-weight:750; }
+    .import-reconcile-total input { width:130px; padding:9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); font:inherit; text-align:right; }
+    .import-reconcile-status { margin-top:10px; padding:10px 12px; border-radius:9px; font-size:12.5px; font-weight:700; line-height:1.45; }
+    .import-reconcile-status.ok { background:#e5f4ec; color:#1e6b4a; }
+    .import-reconcile-status.warn { background:#fdf0e2; color:#9a5b12; }
     .expenses-total { margin-bottom:8px; border-bottom:1px solid var(--line); }
     .expense-filters { display:grid; grid-template-columns:minmax(160px,2fr) repeat(5,minmax(120px,1fr)) auto; align-items:end; gap:10px; margin-bottom:12px; }
     .expense-filters label { display:grid; gap:6px; margin:0; color:var(--muted); font-size:11px; font-weight:700; }

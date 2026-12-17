@@ -1,4 +1,4 @@
-import { parseCSV, parsePdfLines } from "./invoice-import.js";
+import { parseAmount, parseInvoiceCSV, parseInvoicePdf, reconcileInvoice } from "./invoice-import.js";
 import { filterExpenseRows } from "./expense-filters.js";
 import {
   buildMonthlyReport,
@@ -31,6 +31,10 @@ let expenseOwnerFilterId = null;
 let expenseRecordsMode = false;
 let expenseSubpage = "selection";
 let importedRows = [];
+let importedCredits = [];
+let importedPayments = [];
+let importedInvoiceSummary = null;
+let importedInvoiceTotalOverride = null;
 let importingExpenses = false;
 
 const colorOptions = [
@@ -1525,21 +1529,65 @@ onSubmit("#budget-form", async event => {
 function renderImportedRows() {
   const container = $("#import-list");
   $("#import-selected").disabled = !importedRows.some(row => row.checked) || !$("#import-card").value;
-  if (!importedRows.length) { container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>'; return; }
+  if (!importedRows.length && !importedCredits.length && !importedPayments.length) {
+    container.innerHTML = '<div class="empty">Não encontramos lançamentos automaticamente.</div>';
+    return;
+  }
   const selectedCount = importedRows.filter(row => row.checked).length;
   const selectedTotal = importedRows.reduce((sum, row) =>
     sum + (row.checked ? Math.round(Number(row.amount) * 100) : 0), 0
   ) / 100;
-  container.innerHTML = importedRows.map((row, index) => `
+  const summary = importedInvoiceSummary || {};
+  const reconciliation = reconcileInvoice(
+    { ...summary, credits: importedCredits },
+    selectedTotal,
+    importedInvoiceTotalOverride
+  );
+  const formatDate = row => new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR");
+  const purchases = importedRows.map((row, index) => `
     <div class="import-row"><label class="import-check"><input type="checkbox" data-row="${index}" ${row.checked ? "checked" : ""} /><span></span></label>
-      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${new Date(`${row.date}T12:00:00`).toLocaleDateString("pt-BR")} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · ${row.installments > 1 ? `${row.installmentNumber}/${row.installments} parcelas` : "à vista"} · responsável será escolhido depois</small></div>
       <div class="expense-amount"><strong>${money(row.amount)}</strong></div>
-    </div>`).join("") + `
-    <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>`;
+    </div>`).join("");
+  const creditRows = [...importedCredits, ...importedPayments].map(row => `
+    <div class="import-row import-credit-row"><span class="import-badge">${row.kind === "payment" ? "Pagamento" : "Crédito"}</span>
+      <div class="expense-info"><strong>${escapeHTML(row.description)}</strong><small>${formatDate(row)} · fora da soma e da importação</small></div>
+      <div class="expense-amount"><strong>− ${money(row.amount)}</strong></div>
+    </div>`).join("");
+  const totalValue = reconciliation.invoiceTotal === null
+    ? ""
+    : reconciliation.invoiceTotal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const differenceLine = reconciliation.invoiceTotal === null
+    ? '<div class="import-reconcile-status warn">Não li o total da fatura. Digite o total acima para conferir o fechamento.</div>'
+    : reconciliation.matches
+      ? '<div class="import-reconcile-status ok">✓ Fecha com o total da fatura.</div>'
+      : `<div class="import-reconcile-status warn">Diferença de ${money(Math.abs(reconciliation.difference))} ${reconciliation.difference > 0 ? "a menos" : "a mais"} que o total da fatura. Confira os lançamentos antes de importar.</div>`;
+  container.innerHTML = `
+    <p class="import-section-title">Compras (${importedRows.length})</p>
+    ${purchases || '<div class="empty">Nenhuma compra encontrada.</div>'}
+    <div class="import-total"><span>Total selecionado (${selectedCount})</span><strong>${money(selectedTotal)}</strong></div>
+    ${creditRows ? `<p class="import-section-title">Créditos e pagamentos detectados</p>${creditRows}` : ""}
+    <div class="import-reconcile">
+      <p class="import-section-title">Conciliação com a fatura</p>
+      <div class="import-reconcile-row"><span>Compras selecionadas</span><strong>${money(reconciliation.debits)}</strong></div>
+      ${reconciliation.credits ? `<div class="import-reconcile-row"><span>Créditos detectados</span><strong>− ${money(reconciliation.credits)}</strong></div>` : ""}
+      ${reconciliation.charges ? `<div class="import-reconcile-row"><span>Encargos da fatura</span><strong>+ ${money(reconciliation.charges)}</strong></div>` : ""}
+      ${reconciliation.previousNet ? `<div class="import-reconcile-row"><span>Saldo anterior − pagamentos</span><strong>${reconciliation.previousNet < 0 ? "− " : "+ "}${money(Math.abs(reconciliation.previousNet))}</strong></div>` : ""}
+      <div class="import-reconcile-row"><span>Total calculado</span><strong>${money(reconciliation.calculated)}</strong></div>
+      <label class="import-reconcile-total">Total da fatura (R$)
+        <input id="import-invoice-total" type="text" inputmode="decimal" value="${totalValue}" placeholder="0,00" />
+      </label>
+      ${differenceLine}
+    </div>`;
   container.querySelectorAll("[data-row]").forEach(input => input.addEventListener("change", () => {
     importedRows[Number(input.dataset.row)].checked = input.checked;
     renderImportedRows();
   }));
+  container.querySelector("#import-invoice-total")?.addEventListener("change", event => {
+    const value = parseAmount(event.target.value);
+    importedInvoiceTotalOverride = value > 0 ? value : null;
+    renderImportedRows();
+  });
 }
 
 $("#import-card").addEventListener("change", renderImportedRows);
@@ -1549,7 +1597,8 @@ $("#invoice-file").addEventListener("change", async event => {
   if (!file) return;
   $("#file-name").textContent = `Analisando ${file.name}…`;
   try {
-    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) importedRows = parseCSV(await file.text(), billMonth);
+    let invoice;
+    if (file.name.toLowerCase().match(/\.(csv|txt)$/)) invoice = parseInvoiceCSV(await file.text(), billMonth);
     else {
       const pdfjsLib = await import("/vendor/pdfjs/pdf.min.mjs");
       pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
@@ -1573,13 +1622,22 @@ $("#invoice-file").addEventListener("change", async event => {
         }
         if (line) lines.push(line);
       }
-      importedRows = parsePdfLines(lines, billMonth);
+      invoice = parseInvoicePdf(lines, billMonth);
       await loadingTask.destroy();
     }
+    importedRows = invoice.debits;
+    importedCredits = invoice.credits;
+    importedPayments = invoice.payments;
+    importedInvoiceSummary = invoice;
+    importedInvoiceTotalOverride = null;
     $("#file-name").textContent = file.name;
     renderImportedRows();
   } catch (error) {
     importedRows = [];
+    importedCredits = [];
+    importedPayments = [];
+    importedInvoiceSummary = null;
+    importedInvoiceTotalOverride = null;
     $("#file-name").textContent = file.name;
     $("#import-list").innerHTML = `<div class="empty">Não foi possível ler: ${escapeHTML(error.message)}</div>`;
     $("#import-selected").disabled = true;
@@ -1617,6 +1675,10 @@ $("#import-selected").addEventListener("click", async () => {
     });
     clearIdempotencyKey(button);
     importedRows = [];
+    importedCredits = [];
+    importedPayments = [];
+    importedInvoiceSummary = null;
+    importedInvoiceTotalOverride = null;
     $("#invoice-file").value = "";
     $("#file-name").textContent = result.alreadyTracked
       ? `${result.imported} compras novas; ${result.alreadyTracked} parcelas já acompanhadas.`
