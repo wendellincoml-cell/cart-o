@@ -1370,8 +1370,9 @@ function updateInstallmentHint() {
   const hint = $("#expense-installment-hint");
   if (installments <= 1) {
     hint.textContent = amountIsInstallment
-      ? "Compra à vista lida da fatura, na fatura do mês de referência."
-      : "Compra à vista, na fatura do mês da compra.";
+      ? `Compra à vista lida da fatura, na fatura de ${monthLabel(referenceMonth)}.`
+      : `Compra à vista, na fatura de ${monthLabel(referenceMonth)}. ` +
+        "A data da compra pode ser de outro mês.";
     return;
   }
   const lastMonth = addMonths(referenceMonth, installments - current);
@@ -1395,6 +1396,7 @@ function openExpenseCreate() {
   $("#expense-form").reset();
   $("#expense-form").dataset.amountIsInstallment = "false";
   $("#expense-form").dataset.splitCustomized = "false";
+  $("#expense-form").dataset.referenceMonthTouched = "false";
   $("#expense-form [name=id]").value = "";
   $("#expense-modal-title").textContent = "Nova compra";
   $("#expense-submit").textContent = "Salvar compra";
@@ -1418,6 +1420,7 @@ function openExpenseEdit(id, { splitSelected = false } = {}) {
   $("#expense-form [name=description]").value = expense.description;
   $("#expense-form [name=amount]").value = expense.amount;
   $("#expense-form [name=date]").value = expense.date;
+  $("#expense-form").dataset.referenceMonthTouched = "false";
   $("#expense-form").dataset.amountIsInstallment = String(Boolean(expense.amountIsInstallment));
   const isShared = Boolean(expense.shares?.length);
   const isAdmin = activeUser?.role === "admin";
@@ -1527,14 +1530,19 @@ $('#expense-form [name="amount"]').addEventListener("input", () => {
 });
 for (const field of ["installments", "currentInstallment", "installmentReferenceMonth"]) {
   $(`#expense-form [name="${field}"]`).addEventListener("input", () => {
+    if (field === "installmentReferenceMonth") {
+      $("#expense-form").dataset.referenceMonthTouched = "true";
+    }
     updateInstallmentHint();
     updateExpenseSplitPanel();
   });
 }
 $('#expense-form [name="date"]').addEventListener("change", () => {
-  // Compra nova começando da parcela 1: o mês de referência acompanha a
-  // data da compra até o usuário mexer nele.
+  // Compra nova começando da parcela 1: o mês da fatura acompanha a data
+  // da compra até o usuário mexer nele; depois de mexido, trocar a data
+  // não desfaz a escolha (compra de novembro na fatura de dezembro).
   if (!$("#expense-form [name=id]").value &&
+      $("#expense-form").dataset.referenceMonthTouched !== "true" &&
       Number($('#expense-form [name="currentInstallment"]').value) === 1) {
     $('#expense-form [name="installmentReferenceMonth"]').value =
       $('#expense-form [name="date"]').value.slice(0, 7);
@@ -1768,7 +1776,7 @@ onSubmit("#expense-form", async event => {
       !Number.isInteger(currentInstallment) || currentInstallment < 1 ||
       currentInstallment > installments ||
       !/^\d{4}-(0[1-9]|1[0-2])$/.test(form.get("installmentReferenceMonth") || "")) {
-    alert("Confira o parcelamento: número de parcelas de 1 a 36, parcela atual dentro do total e o mês da parcela atual.");
+    alert("Confira o parcelamento: número de parcelas de 1 a 36, parcela atual dentro do total e o mês da fatura.");
     updateInstallmentHint();
     return;
   }

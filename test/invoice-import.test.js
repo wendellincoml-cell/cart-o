@@ -70,6 +70,29 @@ test("manually entered installment totals continue to be divided as before", () 
   });
 });
 
+test("one-off purchase lands in the invoice month, not the purchase month", () => {
+  const expense = {
+    amount: 192.09,
+    date: "2026-11-29",
+    installments: 1,
+    installmentStartMonth: "2026-12",
+    installmentStartNumber: 1
+  };
+  assert.equal(installmentForMonth(expense, "2026-11"), null);
+  assert.deepEqual(installmentForMonth(expense, "2026-12"), {
+    number: 1,
+    count: 1,
+    amount: 192.09
+  });
+  assert.equal(installmentForMonth(expense, "2027-01"), null);
+  // Sem mês da fatura salvo, vale o mês da compra, como antes.
+  assert.deepEqual(installmentForMonth({ ...expense, installmentStartMonth: null }, "2026-11"), {
+    number: 1,
+    count: 1,
+    amount: 192.09
+  });
+});
+
 test("amount sign is read in every invoice format", () => {
   assert.equal(parseAmount("-1.234,56"), -1234.56);
   assert.equal(parseAmount("- 1.234,56"), -1234.56);

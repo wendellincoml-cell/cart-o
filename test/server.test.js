@@ -1604,6 +1604,77 @@ test("manual installment purchase can start mid-plan without past invoices", asy
   assert.equal(getMonthExpenseRows([stored], "2026-11").length, 0);
 });
 
+test("one-off purchase respects the invoice month, keeping the purchase date", async () => {
+  const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  // Caso Nubank dez/2026: compras à vista de novembro na fatura de dezembro.
+  const items = [
+    { description: "Pix no Crédito Tatiane à vista", amount: 89.11, date: "2026-11-20" },
+    { description: "MERCADO PAGO à vista", amount: 192.09, date: "2026-11-29" }
+  ];
+  const created = [];
+  for (const item of items) {
+    const response = await fetch(`${baseUrl}/api/expenses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookie,
+        "Idempotency-Key": randomUUID()
+      },
+      body: JSON.stringify({
+        ...item,
+        userId: null,
+        cardId: session.cards[0].id,
+        installments: 1,
+        currentInstallment: 1,
+        installmentReferenceMonth: "2026-12"
+      })
+    });
+    assert.equal(response.status, 201);
+    const expense = await response.json();
+    assert.equal(expense.date, item.date);
+    assert.equal(expense.installmentStartMonth, "2026-12");
+    created.push(expense);
+  }
+
+  const adminSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
+  const stored = created.map(expense =>
+    adminSession.expenses.find(item => item.id === expense.id));
+  const december = getMonthExpenseRows(stored, "2026-12");
+  assert.equal(december.length, 2);
+  assert.equal(
+    Math.round(december.reduce((sum, row) => sum + row.installment.amount, 0) * 100),
+    28120
+  );
+  assert.equal(getMonthExpenseRows(stored, "2026-11").length, 0);
+  assert.equal(getMonthExpenseRows(stored, "2027-01").length, 0);
+
+  // Editar sem campos de parcelamento preserva o mês da fatura salvo.
+  const renamed = await fetch(`${baseUrl}/api/expenses/${created[0].id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({ description: "Pix no Crédito Tatiane à vista (editado)" })
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal((await renamed.json()).installmentStartMonth, "2026-12");
+
+  // E a edição consegue mover uma compra à vista antiga para o mês da
+  // fatura, sem mudar a data real da compra.
+  const moved = await fetch(`${baseUrl}/api/expenses/${created[1].id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: cookie },
+    body: JSON.stringify({
+      date: "2026-11-29",
+      installments: 1,
+      currentInstallment: 1,
+      installmentReferenceMonth: "2026-12"
+    })
+  });
+  assert.equal(moved.status, 200);
+  const movedExpense = await moved.json();
+  assert.equal(movedExpense.date, "2026-11-29");
+  assert.equal(movedExpense.installmentStartMonth, "2026-12");
+});
+
 test("installment plan validation rejects invalid counts and current installment", async () => {
   const session = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: cookie } }).then(r => r.json());
   const base = {

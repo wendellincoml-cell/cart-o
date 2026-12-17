@@ -455,8 +455,9 @@ const MAX_INSTALLMENTS = 36;
 // Parcelamento livre: número de parcelas inteiro (1–36), parcela atual e o
 // mês da fatura em que ela cai — assim uma compra antiga já em andamento
 // (ex.: parcela 3/4 na fatura de dezembro) é lançada fiel à fatura, sem
-// criar lançamentos nos meses anteriores. Sem os campos novos, vale o
-// comportamento antigo: parcela 1 no mês da compra.
+// criar lançamentos nos meses anteriores. O mês da fatura vale também
+// para compra à vista (compra de novembro na fatura de dezembro). Sem os
+// campos novos, vale o comportamento antigo: parcela 1 no mês da compra.
 const parseInstallmentPlan = (body, fallback) => {
   const installments = body.installments === undefined
     ? fallback.installments
@@ -1231,7 +1232,10 @@ app.post("/api/expenses", requireAuth, async (req, res) => {
     cardId,
     categoryId: req.body.categoryId || null,
     installments: installmentPlan.installments,
-    installmentStartMonth: installmentPlan.installments > 1 ? installmentPlan.referenceMonth : null,
+    // O mês da fatura vale também para compra à vista: uma compra de
+    // novembro pode cair na fatura de dezembro (fechamento do cartão),
+    // mantendo a data real da compra.
+    installmentStartMonth: installmentPlan.referenceMonth,
     installmentStartNumber: installmentPlan.installments > 1 ? installmentPlan.currentInstallment : 1,
     status: req.body.status || "planned",
     splitAmongCardMembers,
@@ -1483,7 +1487,8 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
         (req.body.currentInstallment !== undefined &&
           Number(req.body.currentInstallment) !== Number(expense.installment_start_number || 1)) ||
         (req.body.installmentReferenceMonth !== undefined &&
-          String(req.body.installmentReferenceMonth || "") !== String(expense.installment_start_month || "")) ||
+          String(req.body.installmentReferenceMonth || "") !==
+            String(expense.installment_start_month || String(expense.purchase_date).slice(0, 7))) ||
         (req.body.status !== undefined && req.body.status !== expense.status);
       if (changesSharedFields) {
         return res.status(403).json({ error: "Compra dividida: você pode selecionar só para você ou manter a divisão. Para editar os dados, peça ao administrador." });
@@ -1521,9 +1526,9 @@ app.patch("/api/expenses/:id", requireAuth, async (req, res) => {
       };
   if (installmentPlan.error) return res.status(400).json({ error: installmentPlan.error });
   const installments = installmentPlan.installments;
-  const installmentStartMonth = installments > 1 || expense.amount_is_installment
-    ? installmentPlan.referenceMonth
-    : null;
+  // Mês da fatura também em compra à vista (ver criação); sem campos de
+  // parcelamento no pedido, o mês salvo é preservado como está.
+  const installmentStartMonth = installmentPlan.referenceMonth;
   const installmentStartNumber = installments > 1 ? installmentPlan.currentInstallment : 1;
   if (userId !== null && !await db.get("SELECT id FROM users WHERE id = ? AND family_id = ?", [userId, req.user.family_id])) {
     return res.status(400).json({ error: "Responsável inválido." });
