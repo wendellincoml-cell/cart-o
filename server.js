@@ -104,9 +104,10 @@ const forgotLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 5 });
 const forgotIpLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
 const inviteRedeemLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
 const resetLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+const adminPasswordLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 20 });
 const rateLimiters = [
   loginLimiter, loginIpLimiter, signupLimiter, forgotLimiter,
-  forgotIpLimiter, inviteRedeemLimiter, resetLimiter
+  forgotIpLimiter, inviteRedeemLimiter, resetLimiter, adminPasswordLimiter
 ];
 const tooManyAttempts = res =>
   res.status(429).json({ error: "Muitas tentativas. Aguarde alguns minutos e tente de novo." });
@@ -968,6 +969,78 @@ app.patch("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {
     }
   });
   res.json(publicUser(await db.get("SELECT * FROM users WHERE id = ?", [user.id])));
+});
+
+// Administrador redefine a senha de um membro da própria família (ex.: pessoa
+// esqueceu a senha e não tem acesso ao e-mail de recuperação). A nova senha
+// nunca é registrada em log nem devolvida na resposta; só o hash é gravado.
+// Trocar a senha de outra pessoa encerra todas as sessões dela e invalida
+// links de recuperação. Na própria conta, o admin confirma a senha atual e
+// a sessão corrente é mantida (as demais são encerradas), para ninguém se
+// trancar para fora sem querer.
+app.post("/api/users/:id/password", requireAuth, requireAdmin, async (req, res) => {
+  const password = String(req.body.password || "");
+  if (password.length < 8) {
+    return res.status(400).json({ error: "A senha deve ter pelo menos 8 caracteres." });
+  }
+  if (adminPasswordLimiter.isLimited(req.ip)) return tooManyAttempts(res);
+  const target = await db.get(
+    "SELECT id, name, password_hash FROM users WHERE id = ? AND family_id = ?",
+    [req.params.id, req.user.family_id]
+  );
+  if (!target) return res.status(404).json({ error: "Membro não encontrado." });
+  const isSelf = target.id === req.user.id;
+  if (isSelf) {
+    const currentPassword = String(req.body.currentPassword || "");
+    const matches = currentPassword
+      ? await bcrypt.compare(currentPassword, target.password_hash)
+      : false;
+    if (!matches) {
+      adminPasswordLimiter.record(req.ip);
+      return res.status(400).json({ error: "Informe sua senha atual para trocar a própria senha." });
+    }
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  await db.transaction(async tx => {
+    await tx.run("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, target.id]);
+    if (isSelf) {
+      await tx.run("DELETE FROM sessions WHERE user_id = ? AND id <> ?",
+        [target.id, hashToken(req.cookies.session)]);
+    } else {
+      await tx.run("DELETE FROM sessions WHERE user_id = ?", [target.id]);
+    }
+    await tx.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [target.id]);
+  });
+  res.json({ ok: true, userId: target.id, name: target.name });
+});
+
+// Administrador gera um link de redefinição para copiar e enviar à pessoa
+// (ex.: pelo WhatsApp). Quem abre o link só define a nova senha — não precisa
+// da senha antiga nem de e-mail. O token é de uso único, fica guardado só o
+// hash dele, vale por 24 horas e gerar um novo invalida o anterior. Ao usar,
+// a troca revoga as sessões como no fluxo de recuperação por e-mail.
+app.post("/api/users/:id/password-reset-link", requireAuth, requireAdmin, async (req, res) => {
+  if (adminPasswordLimiter.isLimited(req.ip)) return tooManyAttempts(res);
+  const target = await db.get(
+    "SELECT id, name FROM users WHERE id = ? AND family_id = ?",
+    [req.params.id, req.user.family_id]
+  );
+  if (!target) return res.status(404).json({ error: "Membro não encontrado." });
+  const token = createOpaqueToken(32);
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  await db.transaction(async tx => {
+    await tx.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [target.id]);
+    await tx.run("INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES (?, ?, ?)",
+      [hashToken(token), target.id, expiresAt]);
+  });
+  const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+  res.status(201).json({
+    ok: true,
+    userId: target.id,
+    name: target.name,
+    link: `${baseUrl}/?reset=${encodeURIComponent(token)}`,
+    expiresAt
+  });
 });
 
 app.delete("/api/users/:id", requireAuth, requireAdmin, async (req, res) => {

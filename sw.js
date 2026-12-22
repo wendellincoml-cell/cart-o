@@ -1,4 +1,4 @@
-const CACHE_NAME = "familia-cartoes-static-v16";
+const CACHE_NAME = "familia-cartoes-static-v17";
 const APP_SHELL = [
   "/",
   "/index.html",
