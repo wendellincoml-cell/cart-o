@@ -1132,11 +1132,12 @@ function renderUsers() {
     const cardAccess = user.role === "admin" ? "Todos os cartões" : cardNames.join(", ") || "Nenhum cartão autorizado";
     return `<article class="user-card"><div class="avatar" style="background:${escapeHTML(user.color)}">${escapeHTML(avatarGlyph(user.avatar))}</div>
       <div><strong>${escapeHTML(user.name)}</strong><small>${escapeHTML(user.email)} · ${escapeHTML(user.role)} · ${money(total)} nesta fatura<br>Acesso às faturas: ${escapeHTML(cardAccess)}</small>
-        ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-user-edit="${escapeHTML(user.id)}">Editar</button>${user.id !== activeUser.id ? `<button type="button" class="text-action danger" data-user-delete="${escapeHTML(user.id)}">Excluir</button>` : ""}</div>` : ""}
+        ${activeUser?.role === "admin" ? `<div class="record-actions"><button type="button" class="text-action" data-user-edit="${escapeHTML(user.id)}">Editar</button><button type="button" class="text-action" data-user-password="${escapeHTML(user.id)}">Alterar senha</button>${user.id !== activeUser.id ? `<button type="button" class="text-action danger" data-user-delete="${escapeHTML(user.id)}">Excluir</button>` : ""}</div>` : ""}
       </div></article>`;
   }).join("");
   $("#user-grid").querySelectorAll("[data-user-edit]").forEach(button => button.addEventListener("click", () => openUserEdit(button.dataset.userEdit)));
   $("#user-grid").querySelectorAll("[data-user-delete]").forEach(button => button.addEventListener("click", () => deleteUser(button.dataset.userDelete)));
+  $("#user-grid").querySelectorAll("[data-user-password]").forEach(button => button.addEventListener("click", () => openUserPassword(button.dataset.userPassword)));
 }
 
 function renderTrash() {
@@ -1875,6 +1876,76 @@ function openUserEdit(id) {
   $("#user-submit").textContent = "Salvar alterações";
   open("#user-modal");
 }
+function openUserPassword(id) {
+  const user = users.find(item => item.id === id);
+  if (!user || activeUser?.role !== "admin") return;
+  const form = $("#user-password-form");
+  form.reset();
+  form.elements.id.value = user.id;
+  const isSelf = user.id === activeUser.id;
+  $("#user-password-title").textContent = isSelf ? "Alterar minha senha" : `Alterar senha de ${user.name}`;
+  $("#user-password-help").textContent = isSelf
+    ? "Confirme sua senha atual e defina a nova. Você continua conectado neste aparelho; as outras sessões são encerradas."
+    : `Defina a nova senha de ${user.name} e passe para a pessoa. As sessões abertas dela serão encerradas e ela entra com a nova senha.`;
+  $("#user-password-current-field").hidden = !isSelf;
+  $("#user-password-link-section").hidden = isSelf;
+  $("#password-link-result").value = "";
+  form.elements.currentPassword.required = isSelf;
+  open("#user-password-modal");
+}
+onSubmit("#user-password-form", async event => {
+  event.preventDefault();
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
+  const id = form.get("id");
+  if (form.get("password") !== form.get("confirmPassword")) {
+    alert("A confirmação não bate com a nova senha.");
+    return;
+  }
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(id)}/password`, {
+      method: "POST",
+      body: JSON.stringify({
+        password: form.get("password"),
+        currentPassword: form.get("currentPassword") || undefined
+      })
+    });
+    formElement.reset();
+    $("#user-password-modal").close();
+    showToast(id === activeUser?.id
+      ? "Sua senha foi alterada."
+      : `Senha de ${result.name} alterada. As sessões dela foram encerradas.`);
+  } catch (error) { alert(error.message); }
+});
+
+$("#generate-password-link").addEventListener("click", async () => {
+  const id = $("#user-password-form").elements.id.value;
+  if (!id) return;
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(id)}/password-reset-link`, {
+      method: "POST",
+      body: "{}"
+    });
+    $("#password-link-result").value = result.link;
+    showToast(`Link de nova senha de ${result.name} gerado. Vale por 24 horas.`);
+  } catch (error) { alert(error.message); }
+});
+$("#copy-password-link").addEventListener("click", async () => {
+  const input = $("#password-link-result");
+  if (!input.value) {
+    alert("Gere o link primeiro.");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(input.value);
+    showToast("Link copiado. Agora é só enviar para a pessoa.");
+  } catch {
+    input.select();
+    document.execCommand("copy");
+    showToast("Link copiado. Agora é só enviar para a pessoa.");
+  }
+});
+
 async function deleteUser(id) {
   if (!confirm("Excluir este membro?")) return;
   try {

@@ -2181,3 +2181,163 @@ test("calculation packages: credits close the invoice and owner changes never ch
     await db.run("DELETE FROM cards WHERE id = ?", [card.id]);
   }
 });
+
+test("admin resets a member password, revoking sessions; non-admin cannot", async () => {
+  const suffix = randomUUID();
+  const memberId = `user-senha-${suffix}`;
+  const memberEmail = `senha-${suffix}@familia.com`;
+  const now = new Date().toISOString();
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, 'family-demo', 'Membro Senha', ?, ?, 'member', '#7059d8', 'person', ?)
+  `, [memberId, memberEmail, await bcrypt.hash("senha-antiga-1", 12), now]);
+  const loginAs = async (email, password) => fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password })
+  });
+  try {
+    const memberLogin = await loginAs(memberEmail, "senha-antiga-1");
+    assert.equal(memberLogin.status, 200);
+    const memberSession = memberLogin.headers.get("set-cookie").split(";")[0];
+    const url = `${baseUrl}/api/users/${memberId}/password`;
+    const post = (sessionCookie, body) => fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(sessionCookie ? { Cookie: sessionCookie } : {}) },
+      body: JSON.stringify(body)
+    });
+    // Sem login e como membro comum: barrado.
+    assert.equal((await post(null, { password: "senha-nova-123" })).status, 401);
+    assert.equal((await post(memberSession, { password: "senha-nova-123" })).status, 403);
+    // Senha curta demais: recusada pela mesma regra do cadastro.
+    assert.equal((await post(cookie, { password: "curta" })).status, 400);
+    // Usuário de outra família não é alcançável.
+    const outsider = await createStandaloneAccount({
+      name: "Fora", email: `fora-${suffix}@familia.com`, password: "senha-fora-123"
+    });
+    const crossFamily = await fetch(`${baseUrl}/api/users/${outsider.userId}/password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ password: "senha-nova-123" })
+    });
+    assert.equal(crossFamily.status, 404);
+    // Admin redefine: sessão antiga cai, senha antiga falha, nova entra.
+    const reset = await post(cookie, { password: "senha-nova-123" });
+    assert.equal(reset.status, 200);
+    const resetBody = await reset.json();
+    assert.equal(resetBody.name, "Membro Senha");
+    assert.ok(!JSON.stringify(resetBody).includes("senha-nova-123"));
+    const staleSession = await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberSession } });
+    assert.equal(staleSession.status, 401);
+    assert.equal((await loginAs(memberEmail, "senha-antiga-1")).status, 401);
+    assert.equal((await loginAs(memberEmail, "senha-nova-123")).status, 200);
+  } finally {
+    await db.run("DELETE FROM sessions WHERE user_id = ?", [memberId]);
+    await db.run("DELETE FROM users WHERE id = ?", [memberId]);
+  }
+});
+
+test("admin changing own password requires current password and keeps current session", async () => {
+  const suffix = randomUUID();
+  const adminId = `admin-senha-${suffix}`;
+  const adminEmail = `admin-senha-${suffix}@familia.com`;
+  const now = new Date().toISOString();
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, 'family-demo', 'Admin Senha', ?, ?, 'admin', '#7059d8', 'person', ?)
+  `, [adminId, adminEmail, await bcrypt.hash("senha-atual-1", 12), now]);
+  const loginAs = async password => fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: adminEmail, password })
+  });
+  try {
+    const first = await loginAs("senha-atual-1");
+    const currentSession = first.headers.get("set-cookie").split(";")[0];
+    const second = await loginAs("senha-atual-1");
+    const otherSession = second.headers.get("set-cookie").split(";")[0];
+    const url = `${baseUrl}/api/users/${adminId}/password`;
+    const post = body => fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: currentSession },
+      body: JSON.stringify(body)
+    });
+    assert.equal((await post({ password: "senha-nova-456" })).status, 400);
+    assert.equal((await post({ password: "senha-nova-456", currentPassword: "errada-123" })).status, 400);
+    assert.equal((await post({ password: "senha-nova-456", currentPassword: "senha-atual-1" })).status, 200);
+    // Sessão corrente continua; a outra foi encerrada.
+    assert.equal((await fetch(`${baseUrl}/api/session`, { headers: { Cookie: currentSession } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/session`, { headers: { Cookie: otherSession } })).status, 401);
+    assert.equal((await loginAs("senha-atual-1")).status, 401);
+    assert.equal((await loginAs("senha-nova-456")).status, 200);
+  } finally {
+    await db.run("DELETE FROM sessions WHERE user_id = ?", [adminId]);
+    await db.run("DELETE FROM users WHERE id = ?", [adminId]);
+  }
+});
+
+test("admin generates a single-use 24h password reset link for a member", async () => {
+  const suffix = randomUUID();
+  const memberId = `user-link-${suffix}`;
+  const memberEmail = `link-${suffix}@familia.com`;
+  const now = new Date().toISOString();
+  await db.run(`
+    INSERT INTO users (id, family_id, name, email, password_hash, role, color, avatar, created_at)
+    VALUES (?, 'family-demo', 'Membro Link', ?, ?, 'member', '#7059d8', 'person', ?)
+  `, [memberId, memberEmail, await bcrypt.hash("senha-antiga-2", 12), now]);
+  const loginAs = async password => fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: memberEmail, password })
+  });
+  try {
+    const memberLogin = await loginAs("senha-antiga-2");
+    const memberSession = memberLogin.headers.get("set-cookie").split(";")[0];
+    const url = `${baseUrl}/api/users/${memberId}/password-reset-link`;
+    const generate = sessionCookie => fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(sessionCookie ? { Cookie: sessionCookie } : {}) },
+      body: "{}"
+    });
+    assert.equal((await generate(null)).status, 401);
+    assert.equal((await generate(memberSession)).status, 403);
+    const created = await generate(cookie);
+    assert.equal(created.status, 201);
+    const { link, expiresAt } = await created.json();
+    const token = new URL(link).searchParams.get("reset");
+    assert.ok(token.length >= 40);
+    const hours = (new Date(expiresAt) - Date.now()) / 3600000;
+    assert.ok(hours > 23 && hours <= 24);
+    // No banco fica só o hash do token, nunca o token do link.
+    assert.equal(await db.get("SELECT token FROM password_reset_tokens WHERE token = ?", [token]), undefined);
+    assert.ok(await db.get("SELECT token FROM password_reset_tokens WHERE token = ?", [sha256(token)]));
+    // Quem abre o link só define a nova senha; sessões antigas caem.
+    const use = password => fetch(`${baseUrl}/api/auth/reset-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, password })
+    });
+    assert.equal((await use("senha-pelo-link-1")).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/session`, { headers: { Cookie: memberSession } })).status, 401);
+    assert.equal((await loginAs("senha-antiga-2")).status, 401);
+    assert.equal((await loginAs("senha-pelo-link-1")).status, 200);
+    // Uso único: o mesmo link não funciona de novo.
+    assert.equal((await use("outra-senha-123")).status, 400);
+    // Link expirado também é recusado sem revelar nada da conta.
+    const expired = await (await generate(cookie)).json();
+    const expiredToken = new URL(expired.link).searchParams.get("reset");
+    await db.run("UPDATE password_reset_tokens SET expires_at = ? WHERE user_id = ?",
+      [new Date(Date.now() - 1000).toISOString(), memberId]);
+    const expiredUse = await fetch(`${baseUrl}/api/auth/reset-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: expiredToken, password: "senha-expirada-1" })
+    });
+    assert.equal(expiredUse.status, 400);
+    assert.equal((await loginAs("senha-pelo-link-1")).status, 200);
+  } finally {
+    await db.run("DELETE FROM password_reset_tokens WHERE user_id = ?", [memberId]);
+    await db.run("DELETE FROM sessions WHERE user_id = ?", [memberId]);
+    await db.run("DELETE FROM users WHERE id = ?", [memberId]);
+  }
+});
